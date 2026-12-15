@@ -1,0 +1,13 @@
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+
+# Build & Test artifacts
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
