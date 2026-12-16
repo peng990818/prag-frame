@@ -1,187 +1,280 @@
-# `prag-frame` 开发与复盘手册（DEV_HANDBOOK）
+# `prag-frame` 开发者手册与底层原理复盘（DEV_HANDBOOK）
 
-> **文档说明**：本手册用于沉淀 `prag-frame` 从零研发过程中的所有核心架构决策、开发环境排障、编码疑问解答以及每关 Code Review 发现的实战暗坑，方便事后系统性复盘与长期查阅。后续第 2 关 ~ 第 12 关的所有问题与评审结论将持续追加至本手册。
+> **文档定位**：本手册不仅记录 `prag-frame` 从零研发过程中的编码问答（Q&A）与环境排障，更系统沉淀了**导师重点强调的开发注意事项（铁律）、Go 运行时底层原理（内存布局/逃逸/接口机制）以及分布式系统生产级防御原理**。
+> 每条重点均遵循 **【问题/现象 → 开发注意事项 → 背后底层原理】** 的结构编排，后续第 2 关 ~ 第 12 关持续追加更新。
 
 ---
 
 ## 目录索引
 
-- [第一章：架构设计与核心概念复盘（Q1 ~ Q5）](#第一章架构设计与核心概念复盘q1--q5)
-- [第二章：开发环境与工具链排障记录（Q6）](#第二章开发环境与工具链排障记录q6)
-- [第三章：第 1 关（`errors` 统一错误包）编码问答与 Code Review 复盘（Q7 ~ Q12）](#第三章第-1-关errors-统一错误包编码问答与-code-review-复盘q7--q12)
-- [第四章：后续关卡复盘记录（持续更新）](#第四章后续关卡复盘记录持续更新)
+- [第一章：架构设计与分布式系统底层原理（Q1 ~ Q4 + 生产环境 9 大暗坑原理解析）](#第一章架构设计与分布式系统底层原理)
+- [第二章：Go 语言底层机制与框架编码通用注意事项（Go 内功 6 讲）](#第二章go-语言底层机制与框架编码通用注意事项)
+- [第三章：第 1 关（`errors` + 环境基线）实战问答与 Code Review 复盘（Q5 ~ Q11）](#第三章第-1-关errors--环境基线实战问答与-code-review-复盘)
+- [第四章：第 2 关（`metadata/` 与 `transport/`）开发注意事项与设计原理解析](#第四章第-2-关metadata-与-transport-开发注意事项与设计原理解析)
+- [第五章：后续关卡复盘预留区（第 3 关 ~ 第 12 关）](#第五章后续关卡复盘预留区第-3-关--第-12-关)
 
 ---
 
-## 第一章：架构设计与核心概念复盘（Q1 ~ Q5）
+## 第一章：架构设计与分布式系统底层原理
 
 ### Q1：什么是编译期依赖注入（Wire），为什么选它而不是手写或反射 DI？
 
 | 装配方式 | 实现原理 | 核心优缺点 |
 | :--- | :--- | :--- |
 | **纯手写组装** | 在 `main.go` 手写几十行 `NewA -> NewB -> NewC` | 直观但业务模块增多后初始化顺序与 `defer close` 极易写乱，改参数牵一发动全身 |
-| **运行时反射注入**（如 Spring / Uber Fx） | 启动时通过 `reflect` 动态扫描并注入 | 存在黑盒魔法，漏注依赖或循环依赖要到**上线启动才 Panic**，IDE 无法直接跳转到定义 |
-| **编译期注入（`google/wire`）** | 声明 `ProviderSet` 配方，执行 `make wire` 生成 `wire_gen.go` | **兼得鱼与熊掌**：自动算依赖拓扑、编译前拦截缺依赖/循环依赖、生成 100% 零反射普通 Go 代码，且自动按**初始化逆序**串联 `cleanup()` 释放连接 |
+| **运行时反射注入**（如 Spring / Uber Fx） | 启动时通过 `reflect` 动态扫描类型与构造函数并装配 | 存在黑盒魔法：漏注依赖或循环依赖要到**上线启动才 Panic**，IDE 无法直接跳转到定义 |
+| **编译期代码生成（`google/wire`）** | 声明 `ProviderSet` 配方，执行 `make wire` 静态生成 `wire_gen.go` | **兼得鱼与熊掌**：编译前静态拓扑排序并拦截缺依赖/循环依赖，生成 100% 零反射普通 Go 代码 |
 
-* **框架解耦原则**：`prag-frame` 内核本身不绑定 Wire，所有组件均是标准 `NewXxx(...)` 函数；Wire 仅用于脚手架生成的业务工程组装，随时可无痛退回纯手写。
+* **开发注意事项**：
+  1. 凡是持有连接池或后台协程的构造函数（如 DB、Redis、Tracer），应返回 `(T, func(), error)` 三元组，由 Wire 自动串联成**初始化严格逆序**的 `cleanup()` 释放链（先停上层服务、最后关底层连接池），杜绝连接泄漏。
+  2. `prag-frame` 内核本身**绝不依赖 Wire**，所有组件均是标准 `NewXxx(...)` 函数；Wire 仅用于业务工程组装，随时可无痛退回纯手写。
 
 ---
 
 ### Q2：什么是 DTO？为什么要严格拆分 DTO、DO、PO？
 
-在四层架构（`cmd -> server -> service -> biz <- data`）中，同一个业务实体在不同层有三种职责边界：
+在四层架构（`cmd -> server -> service -> biz <- data`）中，同一业务实体在不同边界承担三种完全不同的职责：
 
 | 名称 | 全称 | 所在位置 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| **DTO** | Data Transfer Object（数据传输对象） | `api/`（由 `service` 层收发） | 对外接口契约：定义 JSON 字段名、Protobuf 编号、参数校验与脱敏裁剪 |
-| **DO** | Domain Object（领域业务对象） | `internal/biz/` | 纯粹服务于核心业务逻辑计算，**零 `gorm` / `json` / `http` 第三方包袱** |
+| **DTO** | Data Transfer Object（数据传输对象） | `api/`（由 `service` 层收发） | 对外接口契约：定义 JSON 字段名、Protobuf 编号、参数校验与敏感字段裁剪 |
+| **DO** | Domain Object（领域业务对象） | `internal/biz/` | 纯粹服务于核心业务逻辑计算，**零 `gorm` / `json` / `http` 第三方标签包袱** |
 | **PO** | Persistent Object（数据库持久化对象） | `internal/data/` | 映射数据库表结构（携带 `gorm:"column:..."`、`deleted_at` 等存储细节） |
 
-* **混用同一个 `struct` 的三大事故**：
-  1. **安全事故**：数据库新增敏感字段（如 `password_hash`、`risk_level`）忘记加 `json:"-"`，直接通过接口泄漏给前端。
-  2. **改库即炸接口**：重构表字段名直接破坏对外 JSON/RPC 协议。
-  3. **架构腐化**：核心业务逻辑层（`biz`）被特定 ORM 和传输协议绑死。
-* **标准流转链路**：`service` 层负责 **`DTO <-> DO`** 转换，`data` 层负责 **`DO <-> PO`** 转换。
+* **开发注意事项（混用同一个 `struct` 的三大事故）**：
+  1. **安全事故**：数据库表新增敏感字段（如 `password_hash`、`risk_level`）忘记加 `json:"-"`，接口直接把隐私序列化泄漏给前端。
+  2. **改库即炸接口**：重构表字段名或拆表，直接破坏对外 JSON/RPC 协议导致调用方崩溃。
+  3. **架构腐化**：核心 `biz` 业务层被特定 ORM 和传输协议绑死，无法独立单测与复用。
+* **标准流转链路**：`service` 层负责 **`DTO <-> DO`** 转换，`data` 层负责 **`DO <-> PO`** 转换；`data` 层实现 `biz` 层定义的 `Repo` 接口（依赖倒置）。
 
 ---
 
 ### Q3：如何专业地测试与压测微服务框架性能？
 
-1. **第一层：Go 原生微基准压测（测框架自身损耗）**
-   ```bash
-   go test -bench=. -benchmem -cpu=1,4,8 ./...
-   ```
-   * 重点关注 `ns/op`（单次开销）、`B/op` 与 `allocs/op`（低堆分配才能减少高并发下 GC 停顿毛刺），以及 `b.RunParallel` 下的多核锁竞争表现。
-2. **第二层：端到端网络极限压测（测吞吐与过载保护）**
-   * HTTP 使用 `wrk` / `oha`，gRPC 使用 `ghz`。
-   * 重点看 **QPS**、**P99 尾延迟**（比平均耗时关键 10 倍），以及超大并发打爆阈值时 `ratelimit` 是否能精准返回 `429` 保证进程不 OOM、压测停止后瞬间恢复。
-3. **第三层：`pprof` 火焰图瓶颈定位**
-   ```bash
-   go tool pprof -http=:6060 http://127.0.0.1:9090/debug/pprof/profile?seconds=30
-   ```
-   * 结合 `/debug/pprof/heap` 与 `/debug/pprof/goroutine` 快速定位 CPU 热点、内存泄漏或协程阻塞。
+* **三层压测体系**：
+  1. **第一层：Go 原生微基准压测（测框架自身微秒级损耗）**：
+     ```bash
+     go test -bench=. -benchmem -cpu=1,4,8 ./...
+     ```
+     * **底层原理**：重点看 `ns/op`（单次开销）与 **`allocs/op`（堆内存分配次数）**。高并发下堆分配越频繁，Go 垃圾回收（GC）的标记清扫压力越大，直接体现为服务端的 **P99 延迟毛刺**；配合 `b.RunParallel` 可暴露多核下的锁竞争（Mutex Contention）。
+  2. **第二层：端到端网络极限压测（测真实吞吐与过载保护）**：
+     * HTTP 用 `wrk` / `oha`，gRPC 用 `ghz`。
+     * 重点关注 **QPS**、**P99 尾延迟**，以及故意用超大并发打爆阈值时，框架 `ratelimit` 是否能精准返回 `429` 保证进程不发生 OOM、且流量回落后瞬间恢复。
+  3. **第三层：`pprof` 火焰图瓶颈定位**：
+     ```bash
+     go tool pprof -http=:6060 http://127.0.0.1:9090/debug/pprof/profile?seconds=30
+     ```
+     * 结合 `/debug/pprof/heap` 与 `/debug/pprof/goroutine` 精确定位 CPU 热点、内存泄漏与协程阻塞。
 
 ---
 
 ### Q4：Prometheus + Grafana 监控应该放框架层还是留给业务服务？
 
-* **结论**：**必须在框架层统一内置技术监控标准，业务服务 0 代码享受基础监控，仅按需添加纯业务指标**。
-* **三大核心原因**：
-  1. **指标命名统一，Grafana 大盘全服务复用**：框架在 `middleware/metrics` 按云原生 **RED 规范**（Rate 请求量、Errors 错误率、Duration 耗时直方图 + In-Flight 并发数）统一输出标准指标与标签（`kind`, `operation`, `code`, `reason`）。
-  2. **防止高基数打爆 Prometheus 内存**：由框架路由层强制上报路由模板（如 `GET /users/{id}`），严禁把带真实用户 ID 的原始 URL 当成指标标签。
-  3. **微内核零污染**：核心层仅引入极轻量的 `go.opentelemetry.io/otel` 纯 API（未注入实现时零内存分配 No-Op）；Exporter 与 Go Runtime 指标封装在独立子模块 `contrib/metrics/prometheus`。
+* **开发注意事项**：**必须在框架层统一内置技术监控标准，业务服务 0 代码享受基础监控，仅按需打点纯业务指标**。
+* **背后的三大底层原理**：
+  1. **RED 黄金指标统一化**：框架在 `middleware/metrics` 统一采集 Rate（请求量）、Errors（错误率）、Duration（耗时直方图）与 In-Flight（在途并发），统一标签为 `(kind, operation, code, reason)`，确保**同一套 Grafana 大盘可直接监控所有微服务**。
+  2. **Prometheus TSDB 倒排索引与“高基数爆炸（Cardinality Explosion）”原理**：
+     * Prometheus 时序数据库为**每一个唯一的标签组合**在内存中建立一条独立 Time Series 并维护倒排索引。
+     * 若业务开发不小心把带真实 ID 的路径（如 `/users/1001`、`/users/1002`）作为 `operation` 标签，百万用户会产生百万条时间序列，直接撑爆 Prometheus 内存。由**框架路由层**强制提取路由模板（`GET /users/{id}`）上报，从根源消灭高基数事故。
+  3. **OTel API 与 SDK 分离**：微内核只引入极轻量的 `go.opentelemetry.io/otel` 纯接口层（未注入 Provider 时默认走零分配 No-Op）；Exporter 与 Go Runtime 指标隔离在 `contrib/metrics/prometheus`。
 
 ---
 
-### Q5：生产级微服务架构自审的 8 大暗坑与防御设计
+### 生产环境 9 大暗坑与防御原理解析（架构自审精华）
 
-1. **公网安全隔离**：引入独立内网运维端口 `transport/ops`（默认 `:9090`），专门承载 `/healthz`、`/readyz`、`/metrics` 和可选 `pprof`，避免与业务端口（`:8000`）混用导致指标泄漏或被刷爆 CPU。
-2. **K8s 零损摘流与防死锁停机**：收到 `SIGTERM` 后先将 `/readyz` 置为 `503` 并从注册中心摘除，等待 `DrainTimeout` 摘流窗口结束再关闭 Server；gRPC 停机用 `select` 包装 `GracefulStop()` 与 `ctx.Done()`，超时自动降级强制 `Stop()`。
-3. **免 `.proto` 约束的泛型双协议统一**：利用 Go 1.22+ 泛型 `http.Handle[Req, Resp]`，让 HTTP 业务方法签名与 gRPC Unary 方法签名完全一致（`func(ctx, *Req) (*Resp, error)`），共享同一套中间件链。
-4. **防嵌套事务连接池死锁**：`contrib/orm/gorm` 的 `InTx(ctx, fn)` 必须先检查 `ctx` 是否已有活跃事务句柄，若有则复用当前事务，严禁二次向连接池申请新连接。
-5. **防弱网误熔断**：错误体系明确区分客户端错误/取消（`4xx` 与 `499 ClientClosed`）与服务端系统故障（`5xx`），熔断器只统计 `IsServerFault(err) == true` 的请求。
-6. **热配置并发安全与密钥防泄漏**：热更新配置使用 `sync/atomic.Pointer[T]` 无锁读取；敏感字段封装 `config.Secret` 类型（实现 `slog.LogValuer` 固定脱敏输出 `***REDACTED***`）。
-7. **微内核依赖洁癖**：核心 `go.mod` 不引入 GORM、Redis、Etcd、Prometheus Exporter 等重型实现，全部下沉 `contrib/*` 独立子模块。
-8. **中间件零闭包分配**：在路由注册期预编译全局中间件与路由级 `Selector` 中间件为单条函数链，请求期零动态闭包分配。
-
----
-
-## 第二章：开发环境与工具链排障记录（Q6）
-
-### Q6：`go get` 报错 `verifying module: invalid GOSUMDB: malformed verifier id`
-
-* **现象**：在执行 `go get google.golang.org/grpc` 时，校验模块签名报错 `invalid GOSUMDB: malformed verifier id`。
-* **根因**：`go env` 全局配置中将旧公司私有仓库域名误填进了 `GOSUMDB`：
-  * **`GOSUMDB`** 负责校验**公网开源包**哈希签名，值必须带公钥或使用 Go 内置公钥的官方域名。
-  * 私有仓库域名只需要填在 **`GOPRIVATE`** 中（用于跳过代理与校验），不能填入 `GOSUMDB`。
-* **解决方案**：
-  ```bash
-  # 清理废弃的私有仓库配置
-  go env -u GOPRIVATE
-  # 将开源包校验源设为国内可直连的官方镜像
-  go env -w GOSUMDB=sum.golang.google.cn
-  ```
-* **环境补充经验**：
-  * 注意区分 GoLand 配置的现代 Go SDK（如 `~/go/go1.27.3/bin/go`）与系统终端 `PATH` 中旧版 Homebrew Go（如 `1.19.5`），执行构建/测试时需确保使用 Go `1.22+` 工具链。
-  * 在 `.gitignore` 中及时忽略 `.idea/`、`.vscode/`、`*.test`、`*.out` 等本地文件。
+1. **公网业务端口与内网运维端口（`transport/ops :9090`）物理隔离**
+   * **注意事项**：严禁把 `/metrics`、`/debug/pprof/*` 直接挂在对外暴露的 `:8000` 业务端口。
+   * **底层原理**：公网暴露 `/metrics` 会泄漏全量内部路由拓扑与业务吞吐指标；暴露 `/debug/pprof/profile?seconds=30` 更可被恶意请求直接制造 CPU 100% 拒绝服务攻击（DoS）。独立内网运维端口可由网关与防火墙做物理隔离。
+2. **K8s 滚动发布 `502` 竞态原理与 `DrainTimeout` 优雅摘流 + gRPC 防死锁停机**
+   * **注意事项**：收到 `SIGTERM` 信号时，**绝不能立刻关闭监听端口**；gRPC 停机**绝不能裸调 `GracefulStop()`**。
+   * **底层原理**：
+     * K8s 发送 `SIGTERM` 给 Pod 的同时，异步通知 Endpoints / kube-proxy / Etcd Watch 更新路由表，这一传播通常有 **1~3 秒延迟**。若进程立刻 `Close()` 端口，上游仍在飞的请求直接撞上 `Connection Refused` 变成 `502`。正确时序：**先置 `/readyz` 为 `503` 并从注册中心摘除 → 保持接单等待 `DrainTimeout` 摘流窗口结束 → 再停 Server**。
+     * 原生 `grpc.Server.GracefulStop()` **不支持 `context` 超时**，一旦有一个客户端长连接或 Stream 卡住不放，进程会永久僵死无法退出。必须用 `select` 监听 `ctx.Done()`，超时后自动降级调用强制 `Stop()`。
+3. **Go 1.22+ 泛型 `Handle[Req, Resp]` 统一双协议方法签名**
+   * **注意事项**：HTTP 业务方法应保持 `func(ctx, *Req) (*Resp, error)` 签名，与 gRPC Unary 一致。
+   * **底层原理**：若写成原生 `http.HandlerFunc(w, r)`，通用中间件拿不到反序列化后的强类型 `req` 和业务返回的 `error`，`validate` 与统一错误码就会失效。泛型桥接把 HTTP 编解码剥离在传输壳边缘，让内部中间件链 100% 协议无关。
+4. **嵌套事务（`tx.InTx` 套 `tx.InTx`）引发数据库连接池永久死锁**
+   * **注意事项**：`contrib/orm/gorm` 的 `InTx(ctx, fn)` 必须检测并复用 `ctx` 中已存在的活跃事务连接。
+   * **底层原理**：假设连接池上限 `MaxOpenConns = 50`，若 50 个并发请求进入外层 `InTx` 各持 1 个连接不放，且内层 `InTx` 盲目再向根 `*gorm.DB` 申请第 2 个连接——所有 50 个协程互相循环等待连接释放，**整个服务瞬间永久死锁**。
+5. **弱网客户端取消（`499`）误触发熔断器雪崩**
+   * **注意事项**：熔断器采样只统计 `errors.IsServerFault(err) == true`（`5xx`）的错误。
+   * **底层原理**：手机端锁屏或用户关闭页面触发 `context.Canceled`（`499 ClientClosed`）属于客户端行为，服务端本身完全健康；若计入失败率，少数弱网用户就能把后端正常集群误熔断，引发雪崩。
+6. **热配置并发读写撕裂（Data Race）与无锁原子切换 + 密钥脱敏**
+   * **注意事项**：热更新配置必须使用 `sync/atomic.Pointer[T]`；密码/密钥字段必须使用 `config.Secret` 类型。
+   * **底层原理**：Go 中多字节结构体与字符串赋值不是原子操作，边写边读会导致内存撕裂崩溃；采用 Copy-on-Write 构造新配置副本再原子切换指针，请求路径零锁竞争。`Secret` 实现 `slog.LogValuer` 与 `fmt.Stringer` 固定返回 `***REDACTED***`，防止日志落盘泄密。
+7. **洋葱中间件链“注册期预编译”消除闭包堆分配（逃逸分析原理）**
+   * **注意事项**：中间件链必须在服务启动/路由注册期一次性拼装完成，**严禁在每次请求进来时动态执行 `Chain(mws...)(handler)`**。
+   * **底层原理**：Go 编译器进行逃逸分析时，`func(next Handler) Handler` 返回的闭包会捕获外部 `next` 变量并逃逸到堆上。若 10 层中间件在每次请求时现场拼接，单次请求平白多出约 10 次堆分配；注册期静态预编译可把请求期链式调用开销压至 **`0 allocs/op`**。
 
 ---
 
-## 第三章：第 1 关（`errors` 统一错误包）编码问答与 Code Review 复盘（Q7 ~ Q12）
+## 第二章：Go 语言底层机制与框架编码通用注意事项
+
+> 这些底层规律贯穿整个 `prag-frame` 的每一关，写代码前先在脑中过一遍，能直接避开 80% 的隐蔽 Bug。
+
+### 1. Go `interface` 双字结构与“类型化 `nil`（Typed Nil）”大坑
+* **底层原理**：Go 的 `error` 接口底层是一个双字结构体 `iface{tab *itab, data unsafe.Pointer}`，分别存储**动态类型**与**动态值**。只有当**类型和值都为 `nil`** 时，`err == nil` 才成立。
+* **实战坑点**：若将 `var nilErr *Error = nil` 传给 `target error`，此时接口的值是 `(*Error)(nil)`，因此 `target != nil`！在实现 `Is(target error) bool` 时，做类型断言 `t, ok := target.(*Error)` 后**必须同时校验 `e != nil && t != nil`**，否则就会触发空指针解引用 Panic。
+
+### 2. Go `map` 的引用本质、`runtime.throw` 致命崩溃与不可变铁律
+* **底层原理**：Go 的 `map` 变量本质上只是一个指向 `*runtime.hmap` 的指针；并且 Go 运行时对并发写同一张 `map` 触发的 `fatal error: concurrent map writes` **使用的是 `runtime.throw` 而非 `panic`——这意味着连 `recovery` 中间件的 `recover()` 都救不了，整个进程直接暴毙退出！**
+* **开发注意事项**：
+  1. **不可变（Clone-on-Write）铁律**：包级全局错误常量（如 `ErrUserNotFound`）以及挂载在 `context.Context` 中的 `Metadata`，任何修改操作（`WithExtension`、`AppendToClientContext`）都**必须先通过 `maps.Clone` / `md.Clone()` 深拷贝后再写**。
+  2. **零值 `nil` 延迟分配**：结构体中不常用的 `map` 字段初始化时保持 `nil`（如 `NewError` 中不写 `map[string]string{}`），能省掉一次 `runtime.makemap` 堆分配，并配合 `json:",omitempty"` 干净省略空字段。
+
+### 3. Go `slice`（24 字节切片头）共享底层数组陷阱
+* **底层原理**：Go 切片是一个 24 字节的描述符 `{Data uintptr, Len int, Cap int}`。直接返回内部切片或浅拷贝切片，调用方修改下标元素甚至 `append`（在 `Cap` 足够时）会直接覆盖原结构体的底层数组！
+* **开发注意事项**：对外暴露内部切片（如 `Metadata.Values(key)`）或做深拷贝（`Metadata.Clone()`）时，一律使用标准库 `slices.Clone` 隔离底层数组。
+
+### 4. `context.WithValue` 必须使用“私有空结构体”做 Key
+* **开发注意事项**：定义 `ctxKey` 时永远写 `type serverMetadataKey struct{}`，传入 `serverMetadataKey{}`，**禁止使用 `string` 常量做 Key**。
+* **背后的两大底层原理**：
+  1. **编译/类型系统级隔离**：不同包定义的未导出 `struct{}` 类型绝不相等，100% 杜绝第三方库与框架的 Key 字符串碰撞覆盖。
+  2. **零内存分配**：`unsafe.Sizeof(struct{}{}) == 0`，所有空结构体指针在 Go 运行时都指向全局唯一的 `runtime.zerobase` 地址，不产生任何堆内存分配。
+
+### 5. 标准库 `errors.Is` / `errors.As` 的洋葱剥离循环原理
+* **底层原理**：`stderrors.Is(err, target)` 内部是一个递归循环：先判断 `err == target` → 再检查 `err` 是否实现 `Is(error) bool` → 最后调用 `Unwrap() error` 剥下一层继续。
+* **开发注意事项**：自定义错误链容器时，必须同时实现 `Unwrap() error`（保住底层因果链）和精确的 `Is(error) bool`（按业务错误码 `Code + Reason` 匹配，不被文案微调影响）。
+
+### 6. 单元测试的“防自环短路假阳性”注意事项
+* **开发注意事项**：测试跨协议编解码（如 `TestGRPCRoundTrip`）时，必须手动切断原对象内存引用（例如把 `status.FromError(orig).Err()` 传给 `FromError`，而不是直接传 `orig`），防止被 `errors.As` 短路命中导致“看似测了编解码，实际一行没跑到”的假阳性通过；所有核心包测试必加 `-race` 与 `-benchmem`。
+
+---
+
+## 第三章：第 1 关（`errors` + 环境基线）实战问答与 Code Review 复盘
 
 > 对应文件：[errors.go](file:///Users/fuyunpeng/project/prag-frame/errors/errors.go)、[codes.go](file:///Users/fuyunpeng/project/prag-frame/errors/codes.go)、[types.go](file:///Users/fuyunpeng/project/prag-frame/errors/types.go)、[errors_test.go](file:///Users/fuyunpeng/project/prag-frame/errors/errors_test.go)
 
-### Q7：私有字段 `cause error` 的设计目的是什么？
+### Q5：`go get` 报错 `verifying module: invalid GOSUMDB: malformed verifier id`
+* **根因**：`go env` 全局配置误将旧公司私有域名填入 `GOSUMDB`。`GOSUMDB` 仅用于校验公网开源包防篡改签名（需要公钥或官方域名）；私有库应配在 `GOPRIVATE` 中跳过校验。
+* **解决**：`go env -u GOPRIVATE` 清理旧私有配置 + `go env -w GOSUMDB=sum.golang.google.cn` 设为国内官方校验镜像；注意本地终端 `PATH` 中的 Go 版本（`1.19.5`）需与 GoLand SDK（`1.27.3`）保持一致。
 
-1. **物理级防泄密**：首字母小写使其在 `encoding/json` 序列化给前端时天然隐身，不会把底层内网 IP、SQL 语句等敏感信息暴露出去。
-2. **对内全透明排障**：在 `Error() string` 中拼接 `e.cause`，服务端日志可以完整保留根因现场。
-3. **打通标准库错误链**：配合 `Unwrap() error { return e.cause }`，让 Go 标准库的 `errors.Is` / `errors.As` 可以穿透业务错误包装直达底层原始错误（如 `sql.ErrNoRows`）。
+### Q6：私有字段 `cause error` 的作用是什么？
+* **物理防泄密**（小写字段不被 `json.Marshal` 暴露给前端） + **对内全透明排障**（`Error()` 输出完整根因） + **打通 `Unwrap()` 错误链**。
 
----
+### Q7：gRPC 隐式接口 `GRPCStatus() *status.Status` 如何实现双协议无损往返？
+* **原理**：Go gRPC 的 `status.FromError` 内部自动断言 `interface{ GRPCStatus() *status.Status }`（Duck Typing）。用 Google 官方标准载体 `&errdetails.ErrorInfo{Reason, Metadata}` 把业务原因与扩展信息塞入 gRPC `Details`，对端遍历 `gs.Details()` 即可无损还原。
 
-### Q8：gRPC 隐式接口 `GRPCStatus() *status.Status` 如何实现双协议无损往返？
+### Q8：`types.go` 文件的职责边界是什么？
+* **架构守门**：消除魔法数字，防止 `internal/biz` 违规 `import "net/http"`；提供 11 组常用状态码构造/判断器与熔断器专用的 `IsServerFault(err)`。
 
-* **底层机制**：`google.golang.org/grpc/status.FromError(err)` 内部会自动断言 `interface{ GRPCStatus() *status.Status }`（Duck Typing）。只要 `*Error` 实现该方法，gRPC 服务端无需任何额外拦截器即可自动携带结构化状态发出。
-* **携带业务字段技巧**：gRPC 原生 `status.Status` 只有 `Code` 和 `Message`，因此用 Google 官方标准载荷 `&errdetails.ErrorInfo{Reason: e.Reason, Metadata: maps.Clone(e.Extensions)}` 挂载业务原因与扩展信息，接收端在 `FromError` 中遍历 `gs.Details()` 提取并无损还原。
+### Q9（重点复盘）：为什么 `FromError` 必须把 `errors.As` 放在 `status.FromError` 之前？
+* **原因**：正因为我们自己的 `*Error` 实现了 `GRPCStatus()`，若 `status.FromError` 排在前面，本进程内的 `*Error` 也会被误认成 gRPC 错误拉去走一遍 Protobuf 打包再拆包，导致：① **私有 `cause` 被洗丢**；② **非标 HTTP 码（如 `422`）被失真篡改为 `500`**；③ **性能白白劣化 300+ 倍**（`744 ns / 31 allocs` vs `~2 ns / 0 allocs`）。
 
----
+### Q10（重点复盘）：三方库 / gRPC 错误本身没有 `cause` 字段，为什么转换时还要调用 `.WithCause(err)`？
+* **视角转换**：不是去读三方错误里有没有 `cause` 字段，而是**把外部传入的整个三方错误对象本身作为起因，存入我们 `Error.cause` 这个内胆槽位**。不加它就会把活的 `error` 对象退化成死字符串，剪断 Go 标准库 `Unwrap()` 链条，导致上层 `errors.Is(ret, io.EOF)` 或 `errors.As(ret, &mysqlErr)` 失效。
 
-### Q9：为什么 `clone()` 拷贝 `Extensions` 必须用 `maps.Clone`？
-
-* **并发安全**：Go 的 `map` 本质是引用类型。若浅拷贝 `Extensions: e.Extensions`，派生错误与全局哨兵错误（如 `var ErrUserNotFound = errors.NotFound(...)`）会共享同一份底层 map；高并发下调用 `WithExtension` 会直接引发 `concurrent map writes` 崩溃。使用标准库 `maps.Clone` 即可保证 `*Error` 的不可变性（Immutability）。
-* **零分配优化**：`NewError` 初始化时 `Extensions` 保持为 `nil` 而非空 `map[string]string{}`，配合 `json:"extensions,omitempty"`，让无扩展字段的报错达到 **`0 allocs/op`**（实测 `BenchmarkNewError` 仅 `1.572 ns/op`、`0 B/op`）。
-
----
-
-### Q10：`types.go` 文件的作用与边界是什么？
-
-* **架构守门**：避免 `internal/biz` 业务层为了传 `404`/`400` 而违规 `import "net/http"` 或硬编码魔法数字，直接用 `errors.NotFound(...)` 等语义构造函数表达意图。
-* **完整工具集**：集中提供 11 组常用 HTTP/RPC 语义错误构造、格式化构造与 `IsXxx` 判断函数，以及熔断器专用的 `IsServerFault(err)`（仅 `Code >= 500` 返回 `true`）。
+### Q11：第 1 关 Code Review 其他核心边界检查清单
+1. **`FromError(nil)` 必须首行返回 `nil`**：因为 `status.FromError(nil)` 会返回 `(OK, true)`，不拦截会误造 `200` 错误对象。
+2. **`FromGRPCCode` 必须覆盖全部 17 个 gRPC 状态码**：初版遗漏了 `codes.Unauthenticated -> 401`，已补齐并抽离常量 `StatusClientClosed = 499`。
+3. **第 1 关实测基准**：`BenchmarkNewError-18` 达到 **`1.572 ns/op | 0 B/op | 0 allocs/op`**；全量单测 `-race` 覆盖率 **88.0%**。
 
 ---
 
-### Q11（重点复盘）：为什么 `FromError` 必须把 `errors.As` 放在 `status.FromError` 之前？
+## 第四章：第 2 关（`metadata/` 与 `transport/`）开发注意事项与设计原理解析
 
-```go
-func FromError(err error) *Error {
-    if err == nil {
-        return nil
-    }
-    // 1. 优先直通：本进程自己的 *Error 原指针返回
-    var target *Error
-    if stderrors.As(err, &target) {
-        return target
-    }
-    // 2. 上下文取消/超时分类（499 / 504）
-    // 3. 跨网络 gRPC wire error 拆包（status.FromError）
-    // 4. 其他普通错误兜底（500 + WithCause）
-}
-```
+> 本章已提前沉淀第 2 关的核心注意事项与背后协议/设计原理，写完代码 Review 后将追加实测复盘。
 
-* **原因**：恰恰因为我们自己的 `*Error` 实现了 `GRPCStatus()` 方法，如果把 `status.FromError(err)` 排在前面，它也会把本进程内的 `*Error` 误认为 gRPC 错误，强行拉去走一遍 Protobuf 打包再拆包，引发三大问题：
-  1. **私有 `cause` 当场洗丢**（Protobuf 不会打包私有 `cause`）；
-  2. **非标 HTTP 状态码失真**（例如 `422` 经 `ToGRPCCode -> Unknown -> FromGRPCCode` 会被篡改为 `500`）；
-  3. **性能白白劣化 300+ 倍**（从 `~2 ns / 0 allocs` 退化为 `~744 ns / 31 allocs`）。
+### 注意事项 1：为什么入站 `ServerContext` 与出站 `ClientContext` 必须用两套 Key 物理隔离？
+* **安全工程原理（Confused Deputy Problem / 糊涂代理人问题）**：
+  * 上游请求带进来的 Header 中包含敏感鉴权信息（如 `Authorization`、`Cookie`）甚至外部伪造的内部字段（如 `X-Internal-Admin: true`）。
+  * 若入站与出站共用同一个 `ctxKey`，本服务在调下游微服务或第三方网关时，会把用户 Token 与伪造 Header 原封不动透传出去，造成**凭证泄漏或越权穿透**。
+  * **铁律**：`ServerContext`（只读入站）与 `ClientContext`（显式出站）物理隔离，只有中间件按白名单显式拷贝的字段（如 `x-trace-id`、`x-tenant-id`）才能进入出站流。
+
+### 注意事项 2：为什么 `Metadata` 所有 Key 必须第一时间 `strings.ToLower(key)`？
+* **网络协议底层差异**：
+  * **HTTP/1.1（RFC 7230）** Header 大小写不敏感，Go `net/http` 会默认转为驼峰首字母大写格式（`CanonicalMIMEHeaderKey`，如 `X-Trace-Id`）。
+  * **HTTP/2 & gRPC（RFC 7540）** 强制要求所有 Header Key **必须全小写**（`x-trace-id`），发送大写 Header 会被 gRPC 协议栈直接拒绝。
+  * **铁律**：在 `Metadata` 入口（`New`/`Pairs`/`Get`/`Values`/`Set`/`Add`/`Delete`）统一 `strings.ToLower`，彻底抹平双协议差异。
+
+### 注意事项 3：微服务扇出并发调用（Fan-out）下 `AppendToClientContext` 的并发安全红线
+* **场景**：一个接口用 `errgroup` 同时并发调用用户服务、订单服务、积分服务，三路协程共享同一个父 `ctx`，各自调用 `metadata.AppendToClientContext(ctx, "x-target", ...)`。
+* **铁律**：如果父 `ctx` 里原本已经存在 `ClientMetadata`，**必须先调用 `md.Clone()` 生成全新副本再追加写入**，绝对不能直接修改从父 `ctx` 取出的原 `Metadata` map（否则直接触发第二章第 2 条所述的 `runtime.throw` 进程级崩溃）。
+
+### 注意事项 4：`Pairs(kv ...string)` 奇数入参防御原则
+* **注意事项**：框架基础工具函数绝不能因为调用方少传一个参数（如 `Pairs("k1", "v1", "k2")`）导致 `kv[i+1]` 下标越界 Panic。循环步进 `i += 2` 时必须判断 `i+1 < len(kv)`（或按 `len(kv) - len(kv)%2` 截断处理），确保零越界风险。
+
+### 注意事项 5：Go 接口隔离原则（ISP）与零拷贝适配在 `transport` 中的落地
+1. **为什么拆开 `Server` 与可选 `Endpointer`？**
+   * 未来接入 Kafka 消费者、Cron 定时任务等后台工作负载时，它们需要统一受 `App` 生命周期 `Start`/`Stop` 调度（实现 `Server`），但它们**没有对外监听端口，也不需要注册到 Etcd**。拆出可选的 `Endpointer` 接口，避免强制所有工作负载实现无意义的 `Endpoint()` 方法。
+2. **为什么 `Transporter` 定义 `Header` 接口而不是直接返回 `metadata.Metadata`？**
+   * 一次 HTTP 请求可能携带几十个 Header（`User-Agent`、`Accept`、`Cookie` 等），但框架中间件实际只会读取其中 2~3 个。
+   * 定义抽象的 `Header` 接口，就能让 HTTP 层**零拷贝直接包装原生 `http.Header`**，按需读取，省掉每次请求把所有 Header 全量拷贝成新 `Metadata` map 的内存与 CPU 开销。
+
+### 第 2 关编码问答与深度原理解析（Q12 ~ Q18）
+
+> 对应文件：[metadata.go](file:///Users/fuyunpeng/project/prag-frame/metadata/metadata.go)、[metadata_test.go](file:///Users/fuyunpeng/project/prag-frame/metadata/metadata_test.go)、[transport.go](file:///Users/fuyunpeng/project/prag-frame/transport/transport.go)、[transport_test.go](file:///Users/fuyunpeng/project/prag-frame/transport/transport_test.go)
+
+#### Q12：`Pairs(kv ...string)` / `New(...)` 中同一个 Key 传多个值怎么处理？为什么用 `Add` 而不是 `Set`？
+* **做法**：调用方重复传同一个 Key 多次（如 `Pairs("X-Tag", "vip", "x-tag", "gray")`），循环内部统一调 **`md.Add(kv[i], kv[i+1])`**。
+* **原理**：
+  1. `...string` 扁平参数无法直接传切片，重复 Key 是传入多值的唯一标准语法（与官方 `grpc/metadata.Pairs` 一致）。
+  2. 在 `New(mds...)` 合并多个 map 时，若不同 map 存在 `"X-Tag"` 和 `"x-tag"`，转小写后会产生键名冲突；Go 的 `map` 遍历顺序是**随机的**，若用 `Set` 会随机丢掉其中一个值，只有用 `Add` 才能保证全部保留。
+
+#### Q13：`Range(f func(k string, v []string) bool)` 是拿来做什么的？没有返回值，使用方怎么知道提前退出？
+* **两大用途**：① 客户端发包前遍历全部出站元数据写进 HTTP/gRPC Header；② 中间件扫描违规字段并实现“找到即停”。
+* **原理**：`return false` **不是 `Range` 汇报给调用方，而是调用方给 `Range` 下达的 `break` 急刹车指令**（`return true` 等价于 `continue`）。调用方自己写的闭包 `f` 可以直接把命中结果赋值给外层局部变量带出。
+* **现代 Go 彩蛋**：`func(func(K, V) bool)` 恰好匹配 Go 1.23+ 原生迭代器 `iter.Seq2[K, V]`，在 Go 1.27 下可直接写 `for k, v := range md.Range { break }`。
+
+#### Q14：既然 `Set` / `Add` 也是导出方法，如何真正防止下游通过 `ctx` 篡改共享 `Metadata`？
+* **演进方案（读写接口分离）**：
+  * **构建期**：`New` / `Pairs` 返回具体可写类型 `Metadata`，允许自由 `Set`/`Add`。
+  * **消费期**：`FromServerContext` / `FromClientContext` 返回只读接口 **`Reader`**（仅含 `Get`、`Values`、`Range`、`Clone`）。
+  * **原理**：在编译期直接从方法集里物理移除 `Set`/`Add`/`Delete`，GoLand 连自动补全都不显示；若确实要改，编译器强制调用方先 `md.Clone()` 出全新副本再改——**0 额外内存分配，安全性超越官方 `grpc/metadata`（仅靠注释约束）**。
+
+#### Q15：每次请求不是都会新建专属的 `md` 吗？为什么还会有并发读写 `map` 问题？
+* **根本原因**：同一次请求在生命周期内往往会**分裂出多个子协程，共享同一个 `ctx`（指向同一份 `md`）**：
+  1. 聚合接口用 `errgroup` **并发扇出调用**多个下游 RPC，各协程同时调 `AppendToClientContext`；
+  2. 主流程返回退栈跑出站中间件读 `md` 的同时，后台起异步协程（如审计日志）也在读 `md`。
+* **原理**：Go 的 `map` 在**多协程同时只读**时 100% 线程安全且无锁；但只要出现 **1 读 + 1 写** 就立刻触发 `runtime.throw` 进程级崩溃。因此：**入站读只读视图 `Reader`，扇出追加 `AppendToClientContext` 必须先 `Clone()`**。
+
+#### Q16：`NewServerContext(ctx, md)` 到底需不需要 `md.Clone()`？（所有权移交 vs 写时复制）
+* **结论**：**不需要 `Clone`**（零拷贝所有权移交），与 `NewClientContext` 保持一致！
+* **原理**：
+  * `NewServerContext` / `NewClientContext` 发生在**并发分叉前的单协程入口**，调用方组装完 `md` 塞进 `ctx` 后即**移交所有权（Ownership Transfer）**，后续不再修改原变量。若此处再 `Clone` 一次，每笔请求白白多一次全量 map+切片堆分配。
+  * 而 `AppendToClientContext` 发生在**并发分叉后的中途派生**，必须先 `oldMd.Clone()`（写时复制 / Copy-on-Write）保护父 `ctx`。
+
+#### Q17：为什么会设计出站 `ClientContext`？请求不是进入我们的服务吗？
+* **微服务双角色模型**：在微服务架构中，服务 A 收到网关请求时扮演 **Server**（读 `ServerContext`）；当它内部再去调下游服务 B 的 RPC/HTTP 时，它同时扮演了 **Client**（写 `ClientContext`）。
+* **三条通道边界区分**：
+  * **收上游**：`metadata.ServerContext`
+  * **给上游回包响应头**：`transport.Transporter.ResponseHeader()`
+  * **调下游带出去的请求头**：`metadata.ClientContext`（物理隔离防上游 `Authorization`/`Cookie` 意外外泄）
+
+#### Q18：`KindOps` 是什么？Go 参数类型简写陷阱与官方英文 GoDoc 规范
+1. **`KindOps = "ops"`**：专指内网运维端口（`:9090`，承载 `/healthz`、`/readyz`、`/metrics`、`pprof`），实现公网隔离、防探针刷屏日志/追踪、防误注册服务发现。
+2. **Go 参数类型简写陷阱**：`func Foo(ctx, md Metadata)` 会让编译器把 `ctx` 也当成 `Metadata` 类型；不同类型参数必须显式写出 `ctx context.Context, md Metadata`。
+3. **Go 官方英文 GoDoc 三大黄金规范**：
+   * **包注释**：必须以 `// Package <pkgname> <verb>...` 开头（紧贴 `package` 行无空行）。
+   * **导出符号注释**：必须以**精确的符号名 + 第三人称单数动词**开头（如 `// NewServerContext returns...`、`// Reader provides...`），`pkg.go.dev` 和 IDE 会直接抽取展示。
+   * **契约显式化**：涉及所有权转移或边界条件（如“调用后不得再修改 `md`”、“奇数参数忽略末尾孤立 key”）必须在 GoDoc 中写明。
+
+#### Q19：64 协程扇出并发压测与 `go test -race` 并发竞态检测的底层原理是什么？
+* **测试设计（制造冲突高压锅）**：在 `TestConcurrentFanOut` 中构造同一个携带入/出站元数据的父 `parent` Context，启动 64 个 goroutine 并发读取 `FromServerContext(parent)` 并同时基于 `parent` 调用 `AppendToClientContext`。若内部未做 `Clone()` 隔离，并发读写会立刻撞上同一张底层 `map`。
+* **底层原理（ThreadSanitizer / TSan）**：
+  1. **编译期指令插桩 + 影子内存（Shadow Memory）**：开启 `-race` 后，Go 编译器在每次内存读写前后插入监控指令，并用 4~8 倍大小的影子内存账本记录每次访问的协程 ID 与逻辑时钟。
+  2. **Happens-Before 静态同步关系判定**：即使多协程在运行时碰巧错开未实际崩溃，只要 TSan 检测到“两个协程对同一地址存在无同步锁/通道的读写交集”，就会立即判定 `WARNING: DATA RACE` 并打印精确的读写行号与协程创建栈。
+* **工程铁律**：由于 `-race` 会带来 **5~10 倍内存开销与 2~10 倍 CPU 减速**，**单测与 CI 必须强制开启 `go test -race ./...`，生产环境 `go build` 严禁开启**。
 
 ---
 
-### Q12（重点复盘）：三方库 / gRPC 错误本身没有 `cause` 字段，为什么转换时还要调用 `.WithCause(err)`？
+### 第 2 关 Code Review 复盘与实测记录
 
-* **视角转换**：`.WithCause(err)` 不是去读取三方错误里有没有叫 `cause` 的字段，而是**把外部传入的整个三方错误对象本身，装进我们自己 `Error.cause` 这个内胆槽位里**。
-* **核心价值**：如果不加 `.WithCause(err)`，`NewError(500, "UNKNOWN", err.Error())` 就把活的 `error` 对象退化成了一段死字符串，会彻底剪断 Go 标准库的 `Unwrap` 链条：
-  * 加上 `.WithCause(err)` 后，上层依然可以通过 `errors.Is(ret, io.EOF)` 或 `errors.As(ret, &mysqlErr)` 一路穿透识别底层原始错误类型。
-
----
-
-### 附：第 1 关 Code Review 其他易错边界清单
-
-1. **`FromError(nil)` 必须首行返回 `nil`**：因为 `status.FromError(nil)` 会返回 `(OK, true)`，若不拦截会错误构造一个非 nil 的 `200` 错误。
-2. **`FromGRPCCode` 映射要全**：需覆盖全部 17 个 gRPC 状态码，特别注意不要漏掉 `codes.Unauthenticated -> http.StatusUnauthorized (401)`。
-3. **Go 接口类型化 `nil` 陷阱**：`var nilErr *Error` 赋值给 `error` 接口后 `target != nil`，因此在 `Is(target error)` 中断言 `t, ok := target.(*Error)` 后必须同时检查 `e != nil && t != nil`。
+1. **Review 发现并优化的 5 处细节**：
+   * **`Clone()` 消除双重哈希开销**：原代码先 `maps.Clone(m)` 再 `for` 循环逐个覆写 `slices.Clone(v)`，等于整张 map 白白哈希复制了两遍；改为 `make(Metadata, len(m))` 单次遍历完成深拷贝，并移除多余的 `"maps"` 导入。
+   * **`Add()` 消除双重 map 查找与空入参幽灵 Key**：原代码先 `if _, ok := m[key1]; !ok { make(...) }` 再 `append`；Go 原生 `append(nil, value...)` 本身就会精确按需分配一次切片，直接 `m[k] = append(m[k], value...)` 少一次哈希查找；同时首行拦截 `len(value) == 0`，防止空调用写入幽灵空切片键。
+   * **`Set()` 与 `Delete()` 精简**：`Set` 拦截 `len(value) == 0` 防空写；`Delete` 直接 `delete(m, strings.ToLower(key))`，去掉多余的 `if _, ok := m[k]` 预查。
+   * **`New(mds...)` 精确预分配容量**：预统计所有入参 map 的总 key 数 `total`，一次性 `make(Metadata, total)` 合并，并消除了 `len(mds) == 0` 时连续分配两次空 map 的浪费。
+   * **`NewServerContext` 统一为零拷贝所有权移交**：去掉冗余 `md.Clone()`，并在 GoDoc 中明确所有权契约。
+2. **第 2 关实测基准与覆盖率（Go 1.27.3 `-race`）**：
+   * `metadata`：单测覆盖率 **97.1%**（64 协程扇出并发压测零竞态）；`BenchmarkMetadataGet` **`10.37 ns/op | 0 B/op | 0 allocs/op`**，`BenchmarkServerContextRoundTrip` **`20.71 ns/op | 48 B/op | 1 allocs/op`**，`BenchmarkAppendToClientContext` **`126.3 ns/op | 480 B/op | 5 allocs/op`**。
+   * `transport`：单测覆盖率 **93.3%**；`BenchmarkTransportContextRoundTrip` **`12.74 ns/op | 48 B/op | 1 allocs/op`**。
 
 ---
 
-## 第四章：后续关卡复盘记录（持续更新）
+## 第五章：后续关卡复盘预留区（第 3 关 ~ 第 12 关）
 
-* **第 2 关：`metadata/` 与 `transport/` 核心契约包** *(待完成与 Review 后补充)*
-* **第 3 关 ~ 第 12 关**：*(随进度持续追加)*
+* **第 3 关：`log`（`slog` 上下文日志 + `Secret` 脱敏）** *(待推进)*
+* **第 4 关：`config`（多源配置 + `${ENV:default}` + `AtomicValue[T]`）** *(待推进)*
+* **第 5 关：`tx` + `health` + `app`（优雅启停状态机）** *(待推进)*
+* **第 6 关 ~ 第 12 关**：*(随进度持续追加)*
