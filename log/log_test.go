@@ -1,3 +1,20 @@
+// Test suite design for package log (mapped directly to Acceptance Criteria AC-1 ~ AC-10):
+//   - AC-1 (TestSecretRedaction): verify Secret masks across fmt, JSON, and slog; Expose returns raw.
+//   - AC-2 (TestNewWithConfigAndValidation): config validation, real file I/O via t.TempDir(),
+//     idempotent cleanup, and WithWriter/WithHandler override precedence.
+//   - AC-3 (TestContextInjectionAndExtractors): static ServiceInfo, ContextWithAttrs cloning,
+//     and chained ContextExtractor hooks.
+//   - AC-4 (TestDerivedLoggerAndDynamicLevel): With() preserves contextHandler, shares LevelVar,
+//     and isolates closer ownership so child.Close() cannot kill parent AsyncWriter.
+//   - AC-5 (TestAccurateCallerSource): dynamic runtime.Caller(0)+1 assertions so comments/edits
+//     never break caller file:line tests across both instance and package-level entry points.
+//   - AC-6 (TestAsyncFlushAndZeroLoss): verify 1,000 queued JSON lines flush intact on cleanup.
+//   - AC-7 (TestAsyncBackpressureAndCloseSafety): deterministic two-channel blockingWriter test
+//     (zero flaky sleeps) for non-blocking drops, concurrent Close(), write-after-close, ticker
+//     flush, and oversized (>16KB) payloads.
+//   - AC-8 (TestConcurrentStress): 64-goroutine -race stress test across logging, context fan-out,
+//     dynamic level flips, and atomic SetDefault swaps.
+//   - AC-10 (Benchmarks): confirm 0 allocs/op on disabled Debug/Debugf, sync Info, and warm AsyncWriter.
 package log
 
 import (
@@ -18,6 +35,8 @@ import (
 	"time"
 )
 
+// safeBuffer wraps bytes.Buffer with a mutex because AsyncWriter flushes from a background
+// goroutine; using a bare bytes.Buffer in tests would cause a false data race in the test double.
 type safeBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -35,6 +54,8 @@ func (b *safeBuffer) String() string {
 	return b.buf.String()
 }
 
+// blockingWriter provides deterministic two-channel synchronization (started/release) to stall
+// AsyncWriter's background loop reliably when testing queue saturation without flaky time.Sleep calls.
 type blockingWriter struct {
 	started chan struct{}
 	release chan struct{}
@@ -47,7 +68,9 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// AC-1: Secret must be redacted across slog, fmt, and JSON serialization.
+// AC-1: Test Secret against every implicit Go formatting/encoding hook (%s/%v/%+v/%#v,
+// json.Marshal, slog JSON/Text, and Infof), asserting negative leak checks and positive
+// RedactedValue presence before verifying Expose() returns the original plaintext.
 func TestSecretRedaction(t *testing.T) {
 	const rawSecret = "super-secret-db-password-123"
 	type dbConfig struct {
@@ -97,7 +120,10 @@ func TestSecretRedaction(t *testing.T) {
 	}
 }
 
-// AC-2: Config validation, file output creation, idempotent cleanup, WithWriter/WithHandler overrides.
+// AC-2: Verify invalid level/format rejection, "warning" alias & whitespace normalization,
+// stdout/stderr paths, nested file creation inside t.TempDir() (auto-cleaned after test),
+// double idempotent cleanup, WithWriter skipping disk creation, and WithHandler preserving
+// static ServiceInfo and context extraction layers.
 func TestNewWithConfigAndValidation(t *testing.T) {
 	if _, _, err := NewWithConfig(Config{Level: "invalid-level"}); err == nil {
 		t.Fatal("expected error for invalid level")
@@ -197,7 +223,9 @@ func TestNewWithConfigAndValidation(t *testing.T) {
 	}
 }
 
-// AC-3: Static service attributes, ContextWithAttrs, and multiple extractors.
+// AC-3: Confirm static ServiceInfo attributes, ContextWithAttrs values, and multiple chained
+// extractors (skipping nil) merge into a single JSON record; also mutate the slice returned
+// by AttrsFromContext to prove defensive cloning prevents aliasing bugs.
 func TestContextInjectionAndExtractors(t *testing.T) {
 	var buf bytes.Buffer
 	l := New(
@@ -240,7 +268,10 @@ func TestContextInjectionAndExtractors(t *testing.T) {
 	}
 }
 
-// AC-4: Derived logger preserves contextHandler, shares atomic LevelVar, and cannot close parent resources.
+// AC-4: Exercise the full parent->child lifecycle: With() preserves contextHandler extraction,
+// shares the parent's atomic *slog.LevelVar, leaves closer nil (so child.Close() cannot stop
+// the parent's shared AsyncWriter), rejects invalid SetLevelString without mutating level,
+// and handles nil receivers safely.
 func TestDerivedLoggerAndDynamicLevel(t *testing.T) {
 	var buf safeBuffer
 	parent := New(
@@ -311,7 +342,9 @@ func TestDerivedLoggerAndDynamicLevel(t *testing.T) {
 	}
 }
 
-// AC-5: Caller source must point to the exact line in log_test.go for both instance and package-level calls.
+// AC-5: Restore global Default() via t.Cleanup to prevent cross-test state pollution, then
+// capture expected line numbers dynamically via runtime.Caller(0)+1 right above each call so
+// future edits/comments above never cause brittle hardcoded line-number failures.
 func TestAccurateCallerSource(t *testing.T) {
 	origDefault := Default()
 	t.Cleanup(func() { SetDefault(origDefault) })
@@ -387,7 +420,9 @@ func TestAccurateCallerSource(t *testing.T) {
 	assertLine("pkg-errorf", line+1)
 }
 
-// AC-6: Async mode must flush 1,000 queued records completely with zero corruption on cleanup.
+// AC-6: Write 1,000 structured JSON entries into a real temp file in async mode, call cleanup()
+// immediately, and parse every line back via bufio.Scanner + json.Unmarshal to prove zero lost,
+// truncated, or corrupted records on graceful shutdown.
 func TestAsyncFlushAndZeroLoss(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "async.log")
 	l, cleanup, err := NewWithConfig(Config{
@@ -435,7 +470,10 @@ func TestAsyncFlushAndZeroLoss(t *testing.T) {
 	}
 }
 
-// AC-7: Non-blocking backpressure drop, write-after-close safety, periodic flush, and oversized buffer handling.
+// AC-7: Stall the background loop deterministically with blockingWriter and queueSize=4,
+// verify 100 burst writes return non-blocking (bounded by a 2s timeout) with Dropped() > 0,
+// test oversized (>16KB) buffer bypass, hammer Close() from 8 goroutines concurrently to prove
+// idempotency, verify write-after-close returns io.ErrClosedPipe, and confirm periodic ticker flush.
 func TestAsyncBackpressureAndCloseSafety(t *testing.T) {
 	bw := &blockingWriter{
 		started: make(chan struct{}),
@@ -505,7 +543,9 @@ func TestAsyncBackpressureAndCloseSafety(t *testing.T) {
 	}
 }
 
-// AC-8: 64 goroutines concurrently logging, mutating context attrs, changing levels, and swapping default logger.
+// AC-8: Run 64 goroutines sharing one parent context and concurrently performing sync/async
+// logging, ContextWithAttrs fan-out, dynamic SetLevel flips, and atomic SetDefault swaps
+// under -race to verify zero data races across every shared state path.
 func TestConcurrentStress(t *testing.T) {
 	origDefault := Default()
 	t.Cleanup(func() { SetDefault(origDefault) })
@@ -549,6 +589,7 @@ func TestConcurrentStress(t *testing.T) {
 	}
 }
 
+// BenchmarkDisabledDebug proves filtered Debug calls short-circuit before Record/PC work (0 allocs/op).
 func BenchmarkDisabledDebug(b *testing.B) {
 	l := New(WithWriter(io.Discard), WithLevel(slog.LevelInfo))
 	ctx := context.Background()
@@ -558,6 +599,7 @@ func BenchmarkDisabledDebug(b *testing.B) {
 	}
 }
 
+// BenchmarkDisabledDebugf proves filtered Debugf skips fmt.Sprintf completely (0 allocs/op).
 func BenchmarkDisabledDebugf(b *testing.B) {
 	l := New(WithWriter(io.Discard), WithLevel(slog.LevelInfo))
 	ctx := context.Background()
@@ -567,6 +609,7 @@ func BenchmarkDisabledDebugf(b *testing.B) {
 	}
 }
 
+// BenchmarkSyncLoggerInfo measures full structured JSON logging overhead on the sync path.
 func BenchmarkSyncLoggerInfo(b *testing.B) {
 	l := New(WithWriter(io.Discard), WithLevel(slog.LevelInfo))
 	ctx := context.Background()
@@ -576,6 +619,8 @@ func BenchmarkSyncLoggerInfo(b *testing.B) {
 	}
 }
 
+// BenchmarkAsyncWriterWrite warms up sync.Pool once before b.Loop() so the measurement
+// reflects true steady-state hot-path allocations (0 allocs/op) rather than cold-start pool init.
 func BenchmarkAsyncWriterWrite(b *testing.B) {
 	aw := NewAsyncWriter(io.Discard, 100*time.Millisecond, 8192)
 	defer aw.Close()

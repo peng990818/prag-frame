@@ -137,8 +137,14 @@
 * **底层原理**：`stderrors.Is(err, target)` 内部是一个递归循环：先判断 `err == target` → 再检查 `err` 是否实现 `Is(error) bool` → 最后调用 `Unwrap() error` 剥下一层继续。
 * **开发注意事项**：自定义错误链容器时，必须同时实现 `Unwrap() error`（保住底层因果链）和精确的 `Is(error) bool`（按业务错误码 `Code + Reason` 匹配，不被文案微调影响）。
 
-### 6. 单元测试的“防自环短路假阳性”注意事项
-* **开发注意事项**：测试跨协议编解码（如 `TestGRPCRoundTrip`）时，必须手动切断原对象内存引用（例如把 `status.FromError(orig).Err()` 传给 `FromError`，而不是直接传 `orig`），防止被 `errors.As` 短路命中导致“看似测了编解码，实际一行没跑到”的假阳性通过；所有核心包测试必加 `-race` 与 `-benchmem`。
+### 6. Go 框架测试代码设计的 7 大通用心法
+1. **表驱动测试（Table-Driven Tests）**：把多组输入/预期/子用例名称放进 `[]struct{}`，配合 `t.Run` 隔离执行，增删用例零重复样板代码。
+2. **防自环短路假阳性**：测试跨协议编解码（如 `TestGRPCRoundTrip`）时，必须手动切断原对象内存引用（传 `status.FromError(orig).Err()` 而非 `orig`），防止被 `errors.As` 短路命中导致“看似绿灯、实际编解码一行没测到”。
+3. **破坏式不可变验证**：测深拷贝/克隆时，故意在调用前或返回后篡改切片元素（如 `"tampered"`），反向证明内部底层数组绝无共享别名。
+4. **测试桩自身必须并发安全**：异步后台协程写缓冲时，测试里绝不能传裸 `bytes.Buffer`（否则 `-race` 报错的是测试桩本身），应包装带 `sync.Mutex` 的 `safeBuffer`。
+5. **用双通道确定性同步替代脆弱的 `time.Sleep`**：测试慢消费者/队列满背压时，设计 `started` + `release` 两个 channel 精确卡住后台协程，既快如闪电又永不出现 CI 偶发超时（Flaky Test）。
+6. **`t.TempDir()` 与 `t.Cleanup()` 零环境污染**：文件 I/O 测试统一写 `t.TempDir()`（测试结束自动回收）；修改包级全局状态（如 `SetDefault`）时第一时间注册 `t.Cleanup` 还原现场。
+7. **`b.ReportAllocs()` + 预热稳态基准**：测试带 `sync.Pool` 的热路径时，在进入 `b.Loop()` 前先预热 1 次，测得才是真实的稳态 `allocs/op`。
 
 ---
 
@@ -170,11 +176,20 @@
 2. **`FromGRPCCode` 必须覆盖全部 17 个 gRPC 状态码**：初版遗漏了 `codes.Unauthenticated -> 401`，已补齐并抽离常量 `StatusClientClosed = 499`。
 3. **第 1 关实测基准**：`BenchmarkNewError-18` 达到 **`1.572 ns/op | 0 B/op | 0 allocs/op`**；全量单测 `-race` 覆盖率 **88.0%**。
 
+### 第 1 关测试代码编写思路（[errors_test.go](../errors/errors_test.go)）
+* **`TestErrorImmutabilityAndConcurrency`**：模拟全局哨兵常量 `ErrUserNotFound`，开 64 个协程并发调用 `WithCause` / `WithExtension` / `WithExtensions` 并做 `json.Marshal`，跑完反向断言原哨兵 `Unwrap() == nil` 且 `len(Extensions) == 0`。
+* **`TestErrorChainAndIs`**：覆盖“同 `Code+Reason` 不同 `Message` 仍匹配”、`Unwrap` 穿透至 `sql.ErrNoRows`、`fmt.Errorf("%w")` 多层包装，以及全方法 `nil` / Typed-Nil 安全。
+* **`TestGRPCRoundTrip`**：表驱动覆盖全部 11 种 HTTP 状态码；**刻意传 `status.FromError(orig).Err()` 切断原指针**，真正走完 `GRPCStatus()` 编码 + `ErrorInfo` 解码全链路。
+* **`TestJSONSerializationSafety`**：**正负双向断言**——负向断言 JSON 中不包含内网 IP `"10.0.8.25"`、`"cause"` 或空 `"extensions"`；正向断言服务端内部 `err.Error()` 仍保留 `"10.0.8.25:3306"` 供排障。
+* **`TestFromErrorAndServerFault`**：重点验证 `FromError(nil) == nil`（规避 `status.FromError(nil) == OK`），并用 `%w` 包装 `context.Canceled`（断言 `499` 且非服务端故障）和 `context.DeadlineExceeded`（断言 `504` 且是服务端故障）。
+* **`TestSemanticHelpers`**：表驱动校验全部 11 组 `Xxx` / `Xxxf` / `IsXxx`（含传 `nil` 必返回 `false`）。
+* **基准测试**：`BenchmarkNewError` 验证延迟初始化 `Extensions` 达成 **`0 allocs/op`**；`BenchmarkGRPCRoundTrip` 量化跨线编解码成本以支撑 `errors.As` 优先直通决策。
+
 ---
 
 ## 第四章：第 2 关（`metadata/` 与 `transport/`）开发注意事项与设计原理解析
 
-> 本章已提前沉淀第 2 关的核心注意事项与背后协议/设计原理，写完代码 Review 后将追加实测复盘。
+> 本章完整记录第 2 关的设计注意事项、协议/并发原理、问答与 Code Review 实测复盘。
 
 ### 注意事项 1：为什么入站 `ServerContext` 与出站 `ClientContext` 必须用两套 Key 物理隔离？
 * **安全工程原理（Confused Deputy Problem / 糊涂代理人问题）**：
@@ -270,6 +285,16 @@
 2. **第 2 关实测基准与覆盖率（Go 1.27.3 `-race`）**：
    * `metadata`：单测覆盖率 **97.1%**（64 协程扇出并发压测零竞态）；`BenchmarkMetadataGet` **`10.37 ns/op | 0 B/op | 0 allocs/op`**，`BenchmarkServerContextRoundTrip` **`20.71 ns/op | 48 B/op | 1 allocs/op`**，`BenchmarkAppendToClientContext` **`126.3 ns/op | 480 B/op | 5 allocs/op`**。
    * `transport`：单测覆盖率 **93.3%**；`BenchmarkTransportContextRoundTrip` **`12.74 ns/op | 48 B/op | 1 allocs/op`**。
+
+### 第 2 关测试代码编写思路（[metadata_test.go](../metadata/metadata_test.go) & [transport_test.go](../transport/transport_test.go)）
+* **`metadata_test.go`**：
+  * `TestNewAndPairs`：刻意制造跨 map 大小写冲突键（`"X-Tag"` 与 `"x-tag"`）验证合并保留；因 Go 原生 map 遍历顺序随机，断言允许 `["a","b"]` 或 `["b","a"]` 防止假失败；同时测 `Pairs` 奇数孤立参数安全忽略。
+  * `TestMetadataCRUDAndImmutability`：破坏式篡改 `Values` 返回切片、调用 `Set` 后原地修改输入切片、修改 `Clone` 结果，三重证明零底层数组别名；并测空 `Add`/`Set` 无副作用及 `nil` 接收者安全。
+  * `TestRange`：验证回调返回 `false` 提前退出（类似 `break`）、回调内改切片不影响原数据、兼容 Go 1.23+ `for range md.Range` 原生语法，以及 `nil` 安全。
+  * `TestContextIsolationAndNilSafety`：验证入站 `Authorization` 绝不泄漏到出站 `ClientContext`；同时断言 **`ok == false && r == nil`**，拦截 Typed-Nil `Reader` 逃逸。
+  * `TestConcurrentFanOut`：64 协程共享同一个父 `ctx`（模拟 `errgroup` 扇出），一边并发读入站 `ServerContext`、一边并发调 `AppendToClientContext`，跑 `-race` 零告警并断言父 `ctx` 未被污染。
+* **`transport_test.go`（纯契约包测试范式）**：
+  * 不引入任何 `net/http` 或 `grpc` 依赖，定义最小内存 Mock（`mockHeader`、`mockTransporter`、`mockServer`）即可完整验证 `Kind.String()`、入/出站 Context 隔离、`nil` 安全与可选 `Endpointer` 接口隔离原则（ISP）。
 
 ---
 
@@ -396,6 +421,21 @@
   * `BenchmarkDisabledDebugf-18`：**`4.257 ns/op | 0 B/op | 0 allocs/op`**
   * `BenchmarkSyncLoggerInfo-18`：**`296.0 ns/op | 0 B/op | 0 allocs/op`**
   * `BenchmarkAsyncWriterWrite-18`：**`261.6 ns/op | 0 B/op | 0 allocs/op`**
+
+### 第三部分：第 3 关测试代码编写思路（[log_test.go](../log/log_test.go)）
+* **两个关键测试桩设计**：
+  * `safeBuffer`：带 `sync.Mutex` 的 `bytes.Buffer`，避免异步后台刷盘协程写缓冲时测试桩自身触发 `-race` 假报警。
+  * `blockingWriter`：用 `started` + `release` 双通道确定性阻塞后台 `loop` 协程，取代脆弱的 `time.Sleep`，毫秒级稳定复现队列满背压。
+* **逐项对应 `AC-1` ~ `AC-10`**：
+  * `TestSecretRedaction`：负向断言无明文 + 正向断言含 `***REDACTED***`，覆盖 `%s/%v/%+v/%#v`、`json.Marshal`、`slog` JSON/Text、`Infof` 与 `.Expose()`。
+  * `TestNewWithConfigAndValidation`：用 `t.TempDir()` 测自动建目录落盘与幂等双调 `cleanup()`；同时验证 `WithWriter` 覆盖时绝不在磁盘创建文件、`WithHandler` 仍保留静态 `ServiceInfo` 和 `contextHandler`。
+  * `TestContextInjectionAndExtractors`：串联 `ServiceInfo` + `ContextWithAttrs` + 多提取器（含 `nil` 提取器防呆），并破坏式篡改 `AttrsFromContext` 返回切片验证深拷贝。
+  * `TestDerivedLoggerAndDynamicLevel`：验证子 Logger 保留 `contextHandler`、联动父 `SetLevelString("debug")`，且 **`child.Close()` 不影响父 `AsyncWriter` 正常刷盘**。
+  * `TestAccurateCallerSource`：先用 `t.Cleanup` 还原全局 `Default()` 防测试污染，再用 **`runtime.Caller(0) + 1` 动态算行号**（避免日后加注释导致硬编码行号全部报错），一次验齐全部 10 个实例与包级调用点。
+  * `TestAsyncFlushAndZeroLoss`：真实文件异步写 1,000 条 JSON 后立刻 `cleanup()`，再逐行 `bufio.Scanner` + `json.Unmarshal` 验证零丢失、零截断、零乱码。
+  * `TestAsyncBackpressureAndCloseSafety`：确定性阻塞下突发写入 100 条（限时 2s 防卡死）断言 `Dropped() > 0`、`>16KB` 超大报文绕过池、8 协程并发 `Close()` 幂等、关后写入返回 `io.ErrClosedPipe` 及定时 Ticker 刷盘。
+  * `TestConcurrentStress`：64 协程共享父 `ctx` 并发打同步/异步日志、扇出 `ContextWithAttrs`、动态切 `SetLevel` 和原子切换 `SetDefault`。
+  * **4 项 Benchmark**：分别证明过滤路径（`Debug`/`Debugf` 跳过 `fmt.Sprintf`）、同步 `Info` 与 **`sync.Pool` 预热后的 `AsyncWriter.Write`** 全部达成 **`0 allocs/op`**。
 
 ---
 

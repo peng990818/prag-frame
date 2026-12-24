@@ -1,3 +1,9 @@
+// Test suite design for package metadata (5 core verification dimensions):
+//  1. Case-insensitive merging & odd-argument bounds safety in New and Pairs.
+//  2. Defensive slice cloning (destructive mutation tests against aliasing bugs).
+//  3. Range early-exit semantics, callback slice isolation, and Go 1.23+ iter.Seq2 compatibility.
+//  4. Strict inbound/outbound context isolation and typed-nil Reader prevention.
+//  5. 64-goroutine fan-out stress testing Copy-on-Write safety under -race.
 package metadata
 
 import (
@@ -7,6 +13,10 @@ import (
 	"testing"
 )
 
+// TestNewAndPairs verifies lowercase key normalization, multi-map merging without silently
+// dropping colliding keys of different casing, and safe truncation of odd-length Pairs input.
+// Note: merged slice order accepts both ["a","b"] and ["b","a"] because Go map iteration
+// order is intentionally randomized.
 func TestNewAndPairs(t *testing.T) {
 	t.Run("New merges maps and normalizes case", func(t *testing.T) {
 		m1 := map[string][]string{"X-Tag": {"a"}, "X-Uid": {"1001"}}
@@ -49,6 +59,9 @@ func TestNewAndPairs(t *testing.T) {
 	})
 }
 
+// TestMetadataCRUDAndImmutability deliberately mutates caller-owned slices before and after
+// Set, Values, and Clone to prove internal backing arrays are never aliased. It also verifies
+// empty Add/Set calls are no-ops and all methods are safe on a nil Metadata receiver.
 func TestMetadataCRUDAndImmutability(t *testing.T) {
 	md := New()
 	md.Add("X-Trace-Id", "t1")
@@ -104,6 +117,9 @@ func TestMetadataCRUDAndImmutability(t *testing.T) {
 	}
 }
 
+// TestRange verifies closure-based early exit (returning false behaves like break),
+// mutation isolation of value slices passed to the callback, native Go 1.23+ range-over-func
+// compatibility (for range md.Range), and nil receiver/callback safety.
 func TestRange(t *testing.T) {
 	md := Pairs("k1", "v1", "k2", "v2", "k3", "v3")
 
@@ -150,6 +166,9 @@ func TestRange(t *testing.T) {
 	md.Range(nil)
 }
 
+// TestContextIsolationAndNilSafety ensures inbound server headers (e.g. Authorization)
+// never leak into outbound client contexts, and checks both ok == false and r == nil so
+// a typed-nil Metadata can never escape as a non-nil Reader interface.
 func TestContextIsolationAndNilSafety(t *testing.T) {
 	// Server and Client contexts must be strictly isolated
 	sMD := Pairs("authorization", "Bearer secret", "x-tenant", "acme")
@@ -192,6 +211,10 @@ func TestContextIsolationAndNilSafety(t *testing.T) {
 	}
 }
 
+// TestConcurrentFanOut simulates an errgroup fan-out where 64 goroutines share one parent
+// context, concurrently reading inbound ServerContext while deriving outbound ClientContext
+// via AppendToClientContext. Run with -race to verify Copy-on-Write isolation and confirm
+// the parent context stays unmodified.
 func TestConcurrentFanOut(t *testing.T) {
 	parent := NewServerContext(context.Background(), Pairs("x-uid", "u1", "x-role", "user"))
 	parent = NewClientContext(parent, Pairs("x-trace-id", "trace-001"))
@@ -229,6 +252,7 @@ func TestConcurrentFanOut(t *testing.T) {
 	}
 }
 
+// BenchmarkMetadataGet confirms case-insensitive lookup incurs zero heap allocations.
 func BenchmarkMetadataGet(b *testing.B) {
 	md := Pairs("x-trace-id", "abc123", "x-tenant-id", "t1", "x-env", "prod")
 	b.ReportAllocs()
@@ -237,6 +261,7 @@ func BenchmarkMetadataGet(b *testing.B) {
 	}
 }
 
+// BenchmarkServerContextRoundTrip measures the zero-copy ownership-transfer entry path.
 func BenchmarkServerContextRoundTrip(b *testing.B) {
 	md := Pairs("x-trace-id", "abc123", "x-tenant-id", "t1")
 	base := context.Background()
@@ -248,6 +273,7 @@ func BenchmarkServerContextRoundTrip(b *testing.B) {
 	}
 }
 
+// BenchmarkAppendToClientContext measures Copy-on-Write cloning overhead during fan-out.
 func BenchmarkAppendToClientContext(b *testing.B) {
 	base := NewClientContext(context.Background(), Pairs("x-trace-id", "abc123"))
 	b.ReportAllocs()

@@ -1,3 +1,12 @@
+// Test suite design for package errors (6 core verification dimensions):
+//  1. Immutability under concurrency: shared package-level sentinels must never race.
+//  2. Stdlib error-chain interoperability: errors.Is / errors.As / Unwrap / nil safety.
+//  3. True wire-boundary gRPC round-trip: cut object identity via status.FromError(orig).Err()
+//     so FromError cannot short-circuit on the *Error fast path.
+//  4. External security vs internal diagnostics: private cause must never leak into JSON,
+//     yet must remain visible in server-side Error() strings.
+//  5. Circuit breaker fault classification: 4xx and 499 (context.Canceled) must not trip breakers.
+//  6. Allocation microbenchmarks: confirm NewError is zero-alloc and quantify gRPC round-trip cost.
 package errors
 
 import (
@@ -16,6 +25,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// TestErrorImmutabilityAndConcurrency spawns 64 goroutines concurrently deriving errors
+// from one shared sentinel (simulating package-level ErrUserNotFound constants).
+// Run with -race to prove Clone-on-Write protects both cause and Extensions maps,
+// then verify the original sentinel remained completely untouched.
 func TestErrorImmutabilityAndConcurrency(t *testing.T) {
 	sentinel := NotFound("USER_NOT_FOUND", "user not found")
 
@@ -56,6 +69,9 @@ func TestErrorImmutabilityAndConcurrency(t *testing.T) {
 	}
 }
 
+// TestErrorChainAndIs validates identity matching by (Code, Reason) rather than Message,
+// transparent Unwrap traversal to underlying causes (e.g. sql.ErrNoRows), wrapping via
+// fmt.Errorf("%w"), and nil-receiver / typed-nil safety on every method.
 func TestErrorChainAndIs(t *testing.T) {
 	sentinel := NotFound("USER_NOT_FOUND", "user not found")
 	derived := sentinel.
@@ -98,6 +114,10 @@ func TestErrorChainAndIs(t *testing.T) {
 	}
 }
 
+// TestGRPCRoundTrip table-tests all 11 HTTP <-> gRPC status code mappings with Reason,
+// Message, and Extensions populated. Passing st.Err() (instead of orig directly) simulates
+// a real remote RPC error across the wire and prevents FromError's errors.As fast path
+// from masking bugs in GRPCStatus() or ErrorInfo decoding.
 func TestGRPCRoundTrip(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -151,6 +171,9 @@ func TestGRPCRoundTrip(t *testing.T) {
 	}
 }
 
+// TestJSONSerializationSafety pairs a negative assertion (private cause IP/details and
+// empty Extensions must never appear in external JSON) with a positive assertion
+// (internal Error() log output must retain the cause for server-side troubleshooting).
 func TestJSONSerializationSafety(t *testing.T) {
 	dbErr := stderrors.New("dial tcp 10.0.8.25:3306: connection refused")
 	err := InternalServer("DB_CONN_ERR", "system busy, please retry later").WithCause(dbErr)
@@ -177,6 +200,10 @@ func TestJSONSerializationSafety(t *testing.T) {
 	}
 }
 
+// TestFromErrorAndServerFault verifies nil handling (avoiding status.FromError(nil) == OK),
+// %w-wrapped context.Canceled (499, non-server-fault) vs context.DeadlineExceeded (504, fault),
+// plain unknown error wrapping (500 UNKNOWN while preserving cause for errors.Is), and
+// confirming 4xx business errors never trigger circuit breakers.
 func TestFromErrorAndServerFault(t *testing.T) {
 	if FromError(nil) != nil {
 		t.Fatal("FromError(nil) must return nil")
@@ -212,6 +239,8 @@ func TestFromErrorAndServerFault(t *testing.T) {
 	}
 }
 
+// TestSemanticHelpers uses a table-driven matrix to verify every Xxx, Xxxf, and IsXxx helper
+// across all 11 HTTP status groups, including nil predicates returning false.
 func TestSemanticHelpers(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -248,6 +277,8 @@ func TestSemanticHelpers(t *testing.T) {
 	}
 }
 
+// BenchmarkNewError measures hot-path error construction; keeping Extensions nil until
+// first write guarantees 0 heap allocations per call.
 func BenchmarkNewError(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
@@ -255,6 +286,8 @@ func BenchmarkNewError(b *testing.B) {
 	}
 }
 
+// BenchmarkGRPCRoundTrip quantifies the full wire encode/decode cost (status + ErrorInfo),
+// explaining why FromError checks errors.As before falling back to status.FromError.
 func BenchmarkGRPCRoundTrip(b *testing.B) {
 	orig := NotFound("USER_NOT_FOUND", "user not found").WithExtension("uid", "1001")
 	b.ReportAllocs()

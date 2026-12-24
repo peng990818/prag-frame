@@ -1,3 +1,8 @@
+// Test suite design for package transport (pure-contract package):
+// Because transport defines only protocol-agnostic interfaces and context helpers (zero
+// HTTP/gRPC implementation dependencies), we use minimal in-memory mocks (mockHeader,
+// mockTransporter, mockServer) to verify interface satisfaction, Kind formatting,
+// inbound/outbound context isolation, nil safety, and optional Endpointer discovery.
 package transport
 
 import (
@@ -7,6 +12,7 @@ import (
 	"testing"
 )
 
+// mockHeader is a minimal in-memory Header implementation used solely for contract tests.
 type mockHeader map[string][]string
 
 func (h mockHeader) Get(key string) string {
@@ -36,6 +42,7 @@ func (h mockHeader) Values(key string) []string {
 	return slices.Clone(h[key])
 }
 
+// mockTransporter simulates a concrete HTTP or gRPC request carrier without importing net/http or grpc.
 type mockTransporter struct {
 	kind      Kind
 	endpoint  string
@@ -50,6 +57,7 @@ func (t *mockTransporter) Operation() string      { return t.operation }
 func (t *mockTransporter) RequestHeader() Header  { return t.reqHeader }
 func (t *mockTransporter) ResponseHeader() Header { return t.rspHeader }
 
+// mockServer implements both Server and the optional Endpointer interface to validate ISP separation.
 type mockServer struct {
 	endpoint string
 }
@@ -58,6 +66,7 @@ func (s *mockServer) Start(context.Context) error { return nil }
 func (s *mockServer) Stop(context.Context) error  { return nil }
 func (s *mockServer) Endpoint() (*url.URL, error) { return url.Parse(s.endpoint) }
 
+// TestKindString table-tests string representations of all defined protocol/workload kinds.
 func TestKindString(t *testing.T) {
 	tests := []struct {
 		kind Kind
@@ -77,6 +86,9 @@ func TestKindString(t *testing.T) {
 	}
 }
 
+// TestTransportContextIsolation verifies server/client Transporter keys never collide,
+// headers are readable/writable through the interface, nil contexts or nil Transporters
+// yield (nil, false), and optional Endpointer type assertion works cleanly.
 func TestTransportContextIsolation(t *testing.T) {
 	srvTr := &mockTransporter{
 		kind:      KindHTTP,
@@ -133,6 +145,8 @@ func TestTransportContextIsolation(t *testing.T) {
 	}
 }
 
+// BenchmarkTransportContextRoundTrip measures the per-request cost of injecting and
+// retrieving a Transporter from context.
 func BenchmarkTransportContextRoundTrip(b *testing.B) {
 	tr := &mockTransporter{kind: KindHTTP, operation: "GET /ping"}
 	base := context.Background()
