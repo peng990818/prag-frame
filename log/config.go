@@ -20,16 +20,26 @@ const (
 
 // Config defines serializable logger settings loaded from YAML, JSON, or environment variables.
 type Config struct {
-	Level          string `json:"level" yaml:"level"`
-	Format         Format `json:"format" yaml:"format"`
-	Output         string `json:"output" yaml:"output"` // "" | "stdout" | "stderr" | file path
-	AddSource      bool   `json:"add_source" yaml:"add_source"`
-	Async          bool   `json:"async" yaml:"async"`
-	AsyncQueueSize int    `json:"async_queue_size" yaml:"async_queue_size"`
-	AsyncInterval  int    `json:"async_interval" yaml:"async_interval"`
-	ServiceName    string `json:"service_name" yaml:"service_name"`
+	// Level is the minimum log level ("debug", "info", "warn", "warning", "error"). Defaults to "info".
+	Level string `json:"level" yaml:"level"`
+	// Format selects JSON or text encoding. Defaults to FormatJSON.
+	Format Format `json:"format" yaml:"format"`
+	// Output selects the destination: ""/"stdout", "stderr", or a local file path.
+	Output string `json:"output" yaml:"output"`
+	// AddSource includes caller file:line source locations in each log record when true.
+	AddSource bool `json:"add_source" yaml:"add_source"`
+	// Async enables non-blocking buffered log writing via AsyncWriter. Defaults to false.
+	Async bool `json:"async" yaml:"async"`
+	// AsyncQueueSize sets the bounded channel capacity when Async is true; <=0 defaults to 4096.
+	AsyncQueueSize int `json:"async_queue_size" yaml:"async_queue_size"`
+	// AsyncInterval sets the periodic flush interval in milliseconds when Async is true; <=0 defaults to 100ms.
+	AsyncInterval int `json:"async_interval" yaml:"async_interval"`
+	// ServiceName is attached as the static "service.name" attribute when non-empty.
+	ServiceName string `json:"service_name" yaml:"service_name"`
+	// ServiceVersion is attached as the static "service.version" attribute when non-empty.
 	ServiceVersion string `json:"service_version" yaml:"service_version"`
-	Env            string `json:"env" yaml:"env"`
+	// Env is attached as the static "env" attribute when non-empty.
+	Env string `json:"env" yaml:"env"`
 }
 
 type options struct {
@@ -49,8 +59,10 @@ type options struct {
 
 func defaultOptions() options {
 	return options{
-		format: FormatJSON,
-		level:  slog.LevelInfo,
+		format:         FormatJSON,
+		level:          slog.LevelInfo,
+		asyncQueueSize: defaultAsyncQueueSize,
+		asyncInterval:  defaultRefreshInterval,
 	}
 }
 
@@ -58,6 +70,7 @@ func defaultOptions() options {
 type Option func(o *options)
 
 // WithWriter sets the destination io.Writer (defaults to os.Stdout).
+// When passed to NewWithConfig, it overrides Config.Output without creating or opening any file.
 func WithWriter(w io.Writer) Option {
 	return func(o *options) {
 		if w != nil {
@@ -108,7 +121,7 @@ func WithAsyncQueueSize(size int) Option {
 // WithAsyncInterval sets the periodic flush interval when async mode is enabled.
 func WithAsyncInterval(interval time.Duration) Option {
 	return func(o *options) {
-		if interval > defaultRefreshInterval {
+		if interval > 0 {
 			o.asyncInterval = interval
 		}
 	}
@@ -161,6 +174,7 @@ func ParseLevel(s string) (slog.Level, error) {
 	return lv, nil
 }
 
+// validateFormat normalizes f to lowercase and validates that it is empty, FormatJSON, or FormatText.
 func validateFormat(f Format) (Format, error) {
 	normalized := Format(strings.ToLower(strings.TrimSpace(string(f))))
 	switch normalized {

@@ -1,35 +1,39 @@
-// Package log preventing information leaks
 package log
 
-import (
-    "log/slog"
-)
+import "log/slog"
 
-type Secret string
-
+// RedactedValue is the masked placeholder emitted whenever a Secret is formatted,
+// logged, or marshaled into text-based encodings such as JSON or YAML.
 const RedactedValue = "***REDACTED***"
 
-// LogValue implements slog.LogValuer so slog never writes the raw secret to logs.
+// Secret wraps sensitive string data (such as database passwords, API keys, or tokens)
+// to prevent accidental plaintext leakage across logs, fmt output, and serialization.
+// Call Expose explicitly when the raw value is genuinely required.
+type Secret string
+
+// LogValue implements slog.LogValuer so structured logs always emit RedactedValue.
 func (s Secret) LogValue() slog.Value {
-    return slog.StringValue(RedactedValue)
+	return slog.StringValue(RedactedValue)
 }
 
-// implements Stringer so slog never writes the raw secret to logs.
+// String implements fmt.Stringer so %s, %v, and %+v always emit RedactedValue.
 func (s Secret) String() string {
-    return RedactedValue
+	return RedactedValue
 }
 
-// implements GoStringer so slog never writes the raw secret to logs.
+// GoString implements fmt.GoStringer so %#v always emits RedactedValue.
 func (s Secret) GoString() string {
-    return RedactedValue
+	return RedactedValue
 }
 
-// implements TextMarshaler so slog never writes the raw secret to logs.
-func (s Secret) MarshalText() (text []byte, err error) {
-    return []byte(RedactedValue), nil
+// MarshalText implements encoding.TextMarshaler so JSON, YAML, and XML encoders
+// always emit RedactedValue.
+func (s Secret) MarshalText() ([]byte, error) {
+	return []byte(RedactedValue), nil
 }
 
-// expose secret
+// Expose returns the underlying raw secret value.
+// Use sparingly at trust boundaries (for example, when constructing a DSN).
 func (s Secret) Expose() string {
-    return string(s)
+	return string(s)
 }

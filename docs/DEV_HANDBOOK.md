@@ -1,7 +1,7 @@
 # `prag-frame` 开发者手册与底层原理复盘（DEV_HANDBOOK）
 
 > **文档定位**：本手册不仅记录 `prag-frame` 从零研发过程中的编码问答（Q&A）与环境排障，更系统沉淀了**导师重点强调的开发注意事项（铁律）、Go 运行时底层原理（内存布局/逃逸/接口机制）以及分布式系统生产级防御原理**。
-> 每条重点均遵循 **【问题/现象 → 开发注意事项 → 背后底层原理】** 的结构编排，后续第 2 关 ~ 第 12 关持续追加更新。
+> 每条重点均遵循 **【问题/现象 → 开发注意事项 → 背后底层原理】** 的结构编排，后续关卡持续追加更新。
 
 ---
 
@@ -11,7 +11,8 @@
 - [第二章：Go 语言底层机制与框架编码通用注意事项（Go 内功 6 讲）](#第二章go-语言底层机制与框架编码通用注意事项)
 - [第三章：第 1 关（`errors` + 环境基线）实战问答与 Code Review 复盘（Q5 ~ Q11）](#第三章第-1-关errors--环境基线实战问答与-code-review-复盘)
 - [第四章：第 2 关（`metadata/` 与 `transport/`）开发注意事项与设计原理解析](#第四章第-2-关metadata-与-transport-开发注意事项与设计原理解析)
-- [第五章：后续关卡复盘预留区（第 3 关 ~ 第 12 关）](#第五章后续关卡复盘预留区第-3-关--第-12-关)
+- [第五章：第 3 关（`log/` 上下文日志内核）底层原理、问答与 Code Review 复盘](#第五章第-3-关log-上下文日志内核底层原理问答与-code-review-复盘)
+- [第六章：后续关卡复盘预留区（第 4 关 ~ 第 12 关）](#第六章后续关卡复盘预留区第-4-关--第-12-关)
 
 ---
 
@@ -143,7 +144,7 @@
 
 ## 第三章：第 1 关（`errors` + 环境基线）实战问答与 Code Review 复盘
 
-> 对应文件：[errors.go](file:///Users/fuyunpeng/project/prag-frame/errors/errors.go)、[codes.go](file:///Users/fuyunpeng/project/prag-frame/errors/codes.go)、[types.go](file:///Users/fuyunpeng/project/prag-frame/errors/types.go)、[errors_test.go](file:///Users/fuyunpeng/project/prag-frame/errors/errors_test.go)
+> 对应文件：[errors.go](../errors/errors.go)、[codes.go](../errors/codes.go)、[types.go](../errors/types.go)、[errors_test.go](../errors/errors_test.go)
 
 ### Q5：`go get` 报错 `verifying module: invalid GOSUMDB: malformed verifier id`
 * **根因**：`go env` 全局配置误将旧公司私有域名填入 `GOSUMDB`。`GOSUMDB` 仅用于校验公网开源包防篡改签名（需要公钥或官方域名）；私有库应配在 `GOPRIVATE` 中跳过校验。
@@ -203,7 +204,7 @@
 
 ### 第 2 关编码问答与深度原理解析（Q12 ~ Q18）
 
-> 对应文件：[metadata.go](file:///Users/fuyunpeng/project/prag-frame/metadata/metadata.go)、[metadata_test.go](file:///Users/fuyunpeng/project/prag-frame/metadata/metadata_test.go)、[transport.go](file:///Users/fuyunpeng/project/prag-frame/transport/transport.go)、[transport_test.go](file:///Users/fuyunpeng/project/prag-frame/transport/transport_test.go)
+> 对应文件：[metadata.go](../metadata/metadata.go)、[metadata_test.go](../metadata/metadata_test.go)、[transport.go](../transport/transport.go)、[transport_test.go](../transport/transport_test.go)
 
 #### Q12：`Pairs(kv ...string)` / `New(...)` 中同一个 Key 传多个值怎么处理？为什么用 `Add` 而不是 `Set`？
 * **做法**：调用方重复传同一个 Key 多次（如 `Pairs("X-Tag", "vip", "x-tag", "gray")`），循环内部统一调 **`md.Add(kv[i], kv[i+1])`**。
@@ -272,9 +273,64 @@
 
 ---
 
-## 第五章：后续关卡复盘预留区（第 3 关 ~ 第 12 关）
+## 第五章：第 3 关（`log/` 上下文日志内核）底层原理、问答与 Code Review 复盘
 
-* **第 3 关：`log`（`slog` 上下文日志 + `Secret` 脱敏）** *(待推进)*
-* **第 4 关：`config`（多源配置 + `${ENV:default}` + `AtomicValue[T]`）** *(待推进)*
+> 对应文件：[logger.go](../log/logger.go)、[config.go](../log/config.go)、[context.go](../log/context.go)、[async.go](../log/async.go)、[secret.go](../log/secret.go)、[log_test.go](../log/log_test.go)
+
+### 1. `Secret` 四道标准库隐式钩子防线与触发时机
+* **四道防线**：`LogValue() slog.Value`（`slog.LogValuer`）、`String() string`（`fmt.Stringer` 防 `%s/%v/%+v`）、`GoString() string`（**`fmt.GoStringer` 专防 `%#v` 扒开底层字面量泄密**）、`MarshalText() ([]byte, error)`（`encoding.TextMarshaler` 通吃 JSON/YAML/XML）。
+* **触发时机**：业务代码从不手动调用它们；而是在 Go 标准库（`fmt`、`slog`、`encoding/json`）即将把字段转成文本输出的最后一瞬间，通过类型断言自动回调。只有真正需要连接 DB/Redis 时才显式调 `.Expose()`（全仓库一搜即可做安全审计）。
+
+### 2. `log/slog` 前后端分离架构与底层零分配黑科技
+* **6 大组件流水线**：`Logger`（前端门面）→ `LevelVar`（原子 `int64` 动态开关）→ `Record`（单条日志信封）→ `Attr/Value`（零装箱键值）→ `LogValuer`（延迟估值/脱敏）→ `Handler`（后端插件，含 `WithAttrs` **启动期预编译 JSON 字节**）。
+* **`slog.Value` 的真实 24 字节内存布局**：
+  * `_ [0]func()`（0 字节，编译期禁用 `==` 比较）+ `num uint64`（8 字节）+ `any any`（16 字节接口双字结构）= **24 字节**。
+  * **存整数零分配**：`num` 存动态值，`any` 存枚举常量 `KindInt64`（命中运行时只读表 `staticuint64s`）。
+  * **存字符串零分配**：把 16 字节 `string` 劈成两半——`num` 存 `len(s)`，`any` 的 8 字节指针槽直接存 `stringptr(unsafe.StringData(s))`。
+* **`slog.Record` 内嵌数组 + `AddAttrs` `!BUG` 探测器 + 无锁写时复制**：
+  * `Record` 内嵌固定数组 `front [5]Attr`，前 5 个字段直接落栈 0 堆分配；溢出部分进 `back []Attr`。
+  * `r.Clone()` 内部仅执行 `r.back = slices.Clip(r.back)`（**0 堆内存分配**），把所有协程看到的**剩余空闲容量（`cap - len`）削成 `0`**，迫使后续 `slices.Grow` 各自开新私有数组，实现**无锁并发写入且不串台**；若忘记调用 `Clone()`，`AddAttrs` 偷瞄 `r.back[len]` 发现非零时会在日志里打印 `!BUG: AddAttrs unsafely called...`。
+* **`slog` 固定 7 字段输出顺序**：`time` → `level` → `source`（第 3 位，开启 `AddSource` 时）→ `msg` → 静态预编译字段 → 本次调用业务字段 → `contextHandler` 自动注入的上下文字段。
+
+### 3. `log/slog` vs `uber-go/zap` 与扩展策略
+* `zap` 序列化快约 25%~30% 且自带采样器，但诞生早无原生 `ctx` 链路参数且引入三方依赖；`slog` 是现代 Go 原生统一门面（地位类似 Java SLF4J），**0 外部依赖且原生贯穿 `ctx`**。
+* 通过预留 `WithHandler(slog.Handler)` 选项，未来极端场景可零业务改动接入 `contrib/log/zap`（`zapslog`）。
+
+### 4. 同步写 OS Page Cache vs 异步批量写、`sync.Pool` 与 `RWMutex` 关停
+* **破除误区**：同步 `file.Write()` 只是把字节拷进操作系统 **Page Cache（纯内存管道，约 2~5µs）**，并非死等物理 SSD `fsync()`；**优势是 Go 进程意外崩溃时内核仍会把最后一条致命日志刷盘**。云原生/K8s 部署默认输出至 `stdout`，由宿主机采集器外挂收集。
+* **异步模式（`AsyncWriter`）内存与性能控制**：
+  * 稳态常驻约 `64 KB ~ 128 KB`（`32KB` `bufio.Writer` + `4096` 槽 `chan *[]byte` 空槽 `32KB` + 池内热缓冲块）；极端背压满队列硬封顶 ~`1~2 MB`，第 4097 条非阻塞丢弃并计入 `Dropped()`。
+  * **规避 `slog` 字节复用竞态**：入队前必须拷贝字节；使用 **`sync.Pool` 借还闭环**（`Write` 借出、`loop` 写完或 `default` 丢弃时通过 `recycleBuf` 归还），并设 `maxPooledBufCap = 16KB` 防止偶发超大日志永久钉死池内存，实现稳态 **`0 allocs/op`**。
+  * **`RWMutex` 防 `send on closed channel`**：`Write` 持读锁（多核并行不互斥）、`Close` 持写锁并配合 `if !a.closed` 幂等关闭通道，再通过 `<-a.done` 等待后台 `bw.Flush()` 排空（`closeError` 在 `close(done)` 前写入、读取在 `<-done` 后，天然符合 Happens-Before）。
+  * **双层资源逆序清理**：`sync.OnceValue` 保证幂等，且必须**先 `aw.Close()` 刷空缓冲，再 `logFile.Close()` 关文件句柄**。
+
+### 5. API 设计原则与高频小技巧
+* **声明式 `Config` + 编程式 `Option` 双轨合一**：`NewWithConfig` 返回 Wire 黄金三元组 `(*Logger, func(), error)`；先填充 `cfg` 再执行 `opts...`，仅当 `o.customHandler == nil && o.writer == nil` 时才解析 `cfg.Output` 打开文件（单测传 `WithWriter(&buf)` 不产生垃圾文件）。
+* **“谁创建，谁关闭（Owner Closes）”**：`Logger` 实现 `io.Closer`（`Close() error`），让 `New(WithAsync(true))` 也有退出刷盘口子；`With()` 派生的子 Logger 共享底层 `AsyncWriter` 与 `*slog.LevelVar`，但 **`closer` 故意置为 `nil`**，防止子模块误关全服务日志！
+* **强约束 `ctx` + `logf` 零浪费短路 + `skip = 3` 精准行号**：取消不带 `ctx` 的 `Info`，全部日志入口强制传 `ctx`（`Debug/Info/Warn/Error` + `f` 格式化版）；`logf` 必须先检查 `Enabled` 再执行 `fmt.Sprintf`；所有 16 个对外入口均**一跳直调** `log(..., 3, ...)` / `logf(..., 3, ...)`，保证 `skip = 3` 统一精准定位业务调用行。
+* **`SetDefault` 同步调用 `slog.SetDefault`（统一全进程日志度量衡）**：若不收编标准库全局 `slog.Default()`，第三方库与标准库调用 `slog.*` 或老式 `log.Printf` 时仍会以纯文本吐向 `os.Stderr`，既进不了配置的日志文件，也容易导致 Loki/ELK 的 JSON 解析器报错而漏报 `ERROR` 告警。调用前需判 `l.slogger != nil` 防止 `slog.SetDefault(nil)` Panic。
+* **标准库小技巧**：`strings.EqualFold` 零分配忽略大小写对比；`slog.Level.UnmarshalText` 解析等级字符串并兼容 `"warning"` 别名与 `TrimSpace`；`bufio.NewWriterSize` 遇已有更大缓冲的 `*bufio.Writer` 会直接复用原对象。
+
+### 6. 第 3 关 Code Review 揪出的 7 个真实 Bug 与实测验收成绩单
+1. **`New` 与 `NewWithConfig` 未初始化 `l.level`（必崩 Nil Pointer Panic）**：调用 `l.level.Set(...)` 时 `l.level` 为 `nil`；现已抽出公共 `buildLogger` 统一 `lv := new(slog.LevelVar)`。
+2. **动态热调级别失效**：`slog.HandlerOptions.Level` 传了静态值 `o.level` 而非原子指针 `lv`；已改为 `Level: lv`。
+3. **静态服务标签被静默丢弃**：原代码写成 `baseHandler.WithAttrs(staticAttrs)` 漏了赋值返回值（`WithAttrs` 返回新 Handler！）；已改为 `baseHandler = baseHandler.WithAttrs(staticAttrs)`，并将 env 标签统一为 `"env"`。
+4. **包级全局函数行号偏移 1 行**：原 `log.Info` 调 `Default().Info` 再调 `l.log(..., 3, ...)` 多了一层栈帧，导致 `AddSource` 指向 `logger.go`；已改为全部一跳直调 `Default().log(ctx, 3, ...)` / `Default().logf(ctx, 3, ...)`。
+5. **缺失 `Logger.Close()` 与 Wire 签名对齐**：补齐 `(l *Logger) Close() error`（仅根 Logger 持有 `closer`），并将 `NewLoggerWithConfig` 统一命名为 `NewWithConfig(cfg, opts...) (*Logger, func(), error)`。
+6. **`AsyncInterval` 被错误锁死 `>= 100ms`**：`WithAsyncInterval` 原判 `interval > defaultRefreshInterval`，`NewWithConfig` 原判 `< defaultRefreshInterval`，导致无法配置更短刷盘间隔（如 `10ms`）；均已改为 `> 0`。
+7. **防呆与代码复用收口**：`for _, opt := range opts` 补 `opt != nil` 守卫；`SetDefault` 同步更新 `slog.SetDefault`；`async.go` 抽出 `recycleBuf` 消除 `Write` 满队列与 `loop` 归还池逻辑重复；统一全包官方英文 GoDoc 注释（包注释仅保留于 `logger.go`）。
+
+* **第 3 关实测基准与覆盖率（Go 1.27.3 `-race`，Apple M5 Pro）**：
+  * `log` 包 10 项验收标准全数通过，`-race` 零竞态，语句覆盖率 **`93.2%`**。
+  * `BenchmarkDisabledDebug-18`：**`4.390 ns/op | 0 B/op | 0 allocs/op`**
+  * `BenchmarkDisabledDebugf-18`：**`4.257 ns/op | 0 B/op | 0 allocs/op`**
+  * `BenchmarkSyncLoggerInfo-18`：**`296.0 ns/op | 0 B/op | 0 allocs/op`**
+  * `BenchmarkAsyncWriterWrite-18`：**`261.6 ns/op | 0 B/op | 0 allocs/op`**
+
+---
+
+## 第六章：后续关卡复盘预留区（第 4 关 ~ 第 12 关）
+
+* **第 4 关：`config`（多源配置 + `${ENV:default}` + `AtomicValue[T]`）** *(进行中)*
 * **第 5 关：`tx` + `health` + `app`（优雅启停状态机）** *(待推进)*
 * **第 6 关 ~ 第 12 关**：*(随进度持续追加)*

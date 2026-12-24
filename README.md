@@ -26,8 +26,8 @@
 | **第 0 关** | 仓库与环境基线 | Go 现代工具链对齐、`go.mod`、MIT `LICENSE`、`.gitignore` 初始化 | ✅ 已完成 |
 | **第 1 关** | `errors` | 不可变 `*Error`、HTTP <-> gRPC 双协议无损映射（`ErrorInfo`）、11 组语义构造函数、`IsServerFault` 熔断分类；`-race` 覆盖率 `88.0%`，`BenchmarkNewError` `0 allocs/op` | ✅ 已完成 |
 | **第 2 关** | `metadata` & `transport` | 跨协议全小写 `Metadata`（`Reader` 编译期只读、入/出站 Context 隔离、扇出 `Clone`）、`Server`/`Endpointer`/`Header`/`Transporter` 契约；`-race` 覆盖率 `97.1%` / `93.3%`，`BenchmarkMetadataGet` `0 allocs/op` | ✅ 已完成 |
-| **第 3 关** | `log` | 基于标准库 `log/slog` 的日志内核（自动提取 `trace_id`/`span_id`/`request_id`、`Secret` 脱敏类型） | 🚧 进行中 |
-| **第 4 关** | `config` | 多源配置引擎（File + `${ENV:default}` 宏替换、启动校验、`sync/atomic.Pointer[T]` 无锁热更新） | ⏳ 待开发 |
+| **第 3 关** | `log` | 基于 `log/slog` 的上下文日志（强制 `ctx`、`Secret` 四重脱敏、配置注入 + Wire 三元组、`sync.Pool` 零分配异步双挡）；`-race` 覆盖率 `93.2%`，异步稳态与过滤路径均 `0 allocs/op` | ✅ 已完成 |
+| **第 4 关** | `config` | 多源配置引擎（File + `${ENV:default}` 宏替换、启动校验、`sync/atomic.Pointer[T]` 无锁热更新） | 🚧 进行中 |
 | **第 5 关** | `tx`, `health`, `app` | 跨层声明式事务接口 `InTx`、健康/就绪探针中心、K8s `DrainTimeout` 零损摘流与优雅停机编排器 | ⏳ 待开发 |
 
 ### 阶段 B：双传输引擎与 9 大治理中间件
@@ -187,8 +187,8 @@ prag-frame/
 ├── metadata/                   # [已完成] 跨服务上下文元数据（Reader 只读视图、入/出站隔离、并发安全）
 ├── transport/                  # [已完成/契约] 传输统一契约与 HTTP / gRPC / Ops 引擎
 ├── middleware/                 # 9 大协议无关预编译洋葱中间件 + Selector
-├── log/                        # [进行中] 基于 log/slog 的上下文日志（trace_id 自动注入、Secret 脱敏）
-├── config/                     # File + Env 宏展开 + 校验 + AtomicValue[T] 无锁热更新
+├── log/                        # [已完成] 基于 log/slog 的上下文日志（Secret 脱敏、零分配异步双挡、精准行号）
+├── config/                     # [进行中] File + Env 宏展开 + 校验 + AtomicValue[T] 无锁热更新
 ├── health/                     # 健康与就绪探针中心
 ├── tx/                         # 无侵入跨层事务传播接口 InTx(ctx, fn)
 ├── registry/                   # 服务注册与发现抽象接口
@@ -266,8 +266,9 @@ type Checker interface {
 ## 六、 可观测性、安全隔离与性能压测体系
 
 1. **业务端口与运维端口物理隔离**：业务流量走 `:8000`（HTTP）/ `:9000`（gRPC）；内部运维探针 `/healthz`、`/readyz`、Prometheus `/metrics` 与可选 `/debug/pprof/*` 统一收敛到独立内网端口 `ops :9090`，杜绝指标信息与性能采样接口暴露公网。
-2. **统一 RED 黄金指标 + 防高基数**：框架内置采集 `prag_server_requests_total`、`prag_server_request_duration_seconds` 与 `prag_server_requests_in_flight`，强制按路由模板聚合标签，配合 `contrib/metrics/prometheus` 开箱对接 Grafana 大盘。
-3. **三层性能压测标准**：
+2. **统一结构化日志底座（`prag-frame/log`）**：全入口强制 `ctx` 传播、四重 `Secret` 自动脱敏、`slog.SetDefault` 收编三方库统一格式与输出目的地，并提供同步（OS Page Cache 保崩溃现场）与异步（`sync.Pool` 零分配批量刷盘）双挡位自由切换。
+3. **统一 RED 黄金指标 + 防高基数**：框架内置采集 `prag_server_requests_total`、`prag_server_request_duration_seconds` 与 `prag_server_requests_in_flight`，强制按路由模板聚合标签，配合 `contrib/metrics/prometheus` 开箱对接 Grafana 大盘。
+4. **三层性能压测标准**：
    * **微基准（`make bench`）**：`go test -bench=. -benchmem -cpu=1,4,8 ./...`，紧盯单次分配 `allocs/op` 与并发锁竞争。
    * **端到端极限压测**：HTTP（`wrk` / `oha`）与 gRPC（`ghz`）验证 QPS、P99 尾延迟及限流 `429` 防雪崩恢复能力。
    * **火焰图定位**：通过内网 `:9090/debug/pprof/profile` 定位 CPU 与内存热点。
