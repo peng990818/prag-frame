@@ -11,7 +11,7 @@
 - [第二章：Go 语言底层机制与框架编码通用注意事项（Go 内功 6 讲）](#第二章go-语言底层机制与框架编码通用注意事项)
 - [第三章：第 1 关（`errors` + 环境基线）实战问答与 Code Review 复盘（Q5 ~ Q11）](#第三章第-1-关errors--环境基线实战问答与-code-review-复盘)
 - [第四章：第 2 关（`metadata/` 与 `transport/`）开发注意事项与设计原理解析](#第四章第-2-关metadata-与-transport-开发注意事项与设计原理解析)
-- [第五章：第 3 关（`log/` 上下文日志内核）完整问答与 Code Review 复盘（Q20 ~ Q36）](#第五章第-3-关log-上下文日志内核完整问答与-code-review-复盘q20--q36)
+- [第五章：第 3 关（`log/` 上下文日志内核）注意事项、问答与复盘（Q20 ~ Q36）](#第五章第-3-关log-上下文日志内核注意事项问答与复盘q20--q36)
 - [第六章：后续关卡复盘预留区（第 4 关 ~ 第 12 关）](#第六章后续关卡复盘预留区第-4-关--第-12-关)
 
 ---
@@ -298,11 +298,55 @@
 
 ---
 
-## 第五章：第 3 关（`log/` 上下文日志内核）完整问答与 Code Review 复盘（Q20 ~ Q36）
+## 第五章：第 3 关（`log/` 上下文日志内核）注意事项、问答与复盘（Q20 ~ Q36）
 
 > 对应文件：[logger.go](../log/logger.go)、[config.go](../log/config.go)、[context.go](../log/context.go)、[async.go](../log/async.go)、[secret.go](../log/secret.go)、[log_test.go](../log/log_test.go)
 
-### 第一部分：第 3 关编码问答与底层原理全记录（Q20 ~ Q36）
+### 第一部分：导师重点强调的开发注意事项与暗坑防线（注意事项 1 ~ 9）
+
+#### 注意事项 1：二次封装日志库必修正 `skip = 3`，且所有对外入口必须“一跳直达”
+* **暗坑**：若在封装的 `Info` 里直接调 `l.slogger.Info`，开启 `AddSource: true` 后全服务日志行号全都会歪到 `logger.go`；若包级 `log.Info` 再去调 `Default().Info`，栈帧又会多 1 层！
+* **铁律**：必须手写 `runtime.Callers(3, pcs[:])` + `slog.NewRecord(..., pcs[0])`，且全部 16 个对外方法（实例 + 包级、`Debug/Info/Warn/Error` + `*f`）均直接调用 `log(ctx, 3, ...)` / `logf(ctx, 3, ...)`，严禁嵌套转发。
+
+#### 注意事项 2：`contextHandler.WithAttrs` / `WithGroup` 绝不能把装饰器外壳弄丢
+* **暗坑**：若写成 `return h.inner.WithAttrs(attrs)`，调完 `logger.With("module", "pay")` 拿到的新 Logger 只剩原生 JSONHandler，`ctx` 里的 `trace_id` 再也提取不出来了。
+* **铁律**：必须重新包裹 `&contextHandler{inner: ..., extractors: h.extractors}` 返回；同时遇 `len(attrs) == 0` / `len(name) == 0` 时直接返回 `h`，省去无意义分配。
+
+#### 注意事项 3：`ContextWithAttrs` 严禁直接 `append(oldAttrs, attrs...)`
+* **暗坑**：当父 `ctx` 中 `oldAttrs` 的底层数组还有剩余 `cap` 时，两个子协程并发 `append` 会同时往父切片同一个下标硬写，触发 Data Race 互相覆盖。
+* **铁律**：必须使用 **`slices.Concat(oldAttrs, attrs)`** 分配全新独立底层数组（写时复制）。
+
+#### 注意事项 4：`AsyncWriter.Write(p)` 必须拷贝脱离 `p` + `sync.Pool` 闭环防泄漏
+* **暗坑**：`slog.JSONHandler` 用 `sync.Pool` 复用字节数组，`Write(p)` 一返回底层内存下一纳秒就会被别的协程覆写，直接把 `p` 塞进 `ch` 会导致 JSON 乱码错位且 `-race` 报错。
+* **铁律**：入队前必须从 `bufPool` 借出并拷贝；**队列满走 `default` 丢弃分支时必须当场归还 `recycleBuf(bufPtr)`**；回收时必须检查 **`cap(*bufPtr) <= maxPooledBufCap (16KB)`**，防止偶发超大日志永久钉死池内存。
+
+#### 注意事项 5：`AsyncWriter` 并发 `Write` 与 `Close` 必须用 `RWMutex` + 幂等判断护航
+* **暗坑**：停机调 `close(a.ch)` 的同一微秒若有协程仍在执行 `a.ch <- bufPtr`，会触发不可恢复的 `panic: send on closed channel`；二次调用 `Close()` 重复 `close(a.ch)` 会触发 `panic: close of closed channel`。
+* **铁律**：`Write` 持读锁 `RLock`（多核并行零互斥），`Close` 持写锁 `Lock` 并检查 `if !a.closed` 才关闭 `ch`，随后通过 `<-a.done` 等待后台协程完成最终 `bw.Flush()` 才返回。
+
+#### 注意事项 6：异步定时兜底 + 严格逆序关闭（绝不关 `Stdout`/`Stderr`）
+* **暗坑**：只靠 `32KB` 缓冲满才刷盘会导致低峰期日志长时间卡在内存里；关闭时若先关 `logFile` 再关 `AsyncWriter`，最后 32KB 遗言日志会写入已关闭句柄而全部丢失！
+* **铁律**：后台 `loop()` 必须配定时 `Ticker`（默认 `100ms`）兜底刷盘；`cleanup` 用 `sync.OnceValue` 封装幂等，且**严格先 `aw.Close()` 排空刷盘，再 `logFile.Close()` 关文件**，同时绝不关闭 `os.Stdout` / `os.Stderr`。
+
+#### 注意事项 7：`Debugf` / `Infof` 必须在 `fmt.Sprintf` 之前先检查 `Enabled`
+* **暗坑**：Go 是先计算函数实参再进入函数体；若写成 `l.log(ctx, 3, slog.LevelDebug, fmt.Sprintf(...))`，即使线上 `INFO` 级别关闭了 `DEBUG`，仍会白跑一遍昂贵的 `fmt.Sprintf` 并产生堆分配。
+* **铁律**：单独实现私有 `logf`，先过 `if !l.slogger.Enabled(ctx, level) { return }` 阀门，再执行 `fmt.Sprintf`。
+
+#### 注意事项 8：并发全局状态、`Config` 平铺标签与基础边界防呆
+1. 全局 `defaultLogger` 必须使用 **`atomic.Pointer[Logger]`** 无锁读写，严禁裸全局变量。
+2. `Config` 中显式平铺 `ServiceName` / `ServiceVersion` / `Env`（规避 `encoding/json` 自动平铺匿名嵌入而 `yaml.v3` 必须加 `,inline` 的跨库差异）。
+3. 大写导出的构造函数（如 `NewAsyncWriter`）**绝不能返回小写未导出类型**。
+4. `Write(p []byte)` 判空必须写 **`len(p) == 0`**（不要写 `p == nil`），同时拦住 `nil` 与空切片 `[]byte{}`。
+
+#### 注意事项 9：“谁创建谁关闭”所有权与 `slog` 易漏陷阱
+1. `With()` 派生的子 Logger 共享父 `AsyncWriter` 和 `*slog.LevelVar`，但 **`closer` 必须留空为 `nil`**，防止子模块 `defer child.Close()` 关瘫全服务日志；`New` 不关闭调用方自行打开并传入的 `*os.File`。
+2. `slog.HandlerOptions.Level` 必须传入原子指针 **`*slog.LevelVar`**（传静态 `slog.Level` 值会导致动态热调级别完全失效）。
+3. `handler.WithAttrs(staticAttrs)` 返回新 Handler，**必须接住返回值**（`baseHandler = baseHandler.WithAttrs(staticAttrs)`），否则静态服务标签会被静默丢弃。
+4. `SetDefault` 同步调用 `slog.SetDefault` 前必须判 `l.slogger != nil`（防官方 `slog.SetDefault(nil)` Panic）。
+
+---
+
+### 第二部分：第 3 关编码问答与底层原理全记录（Q20 ~ Q36）
 
 #### Q20：`(s Secret) LogValue() slog.Value` 如何实现？
 * **实现**：仅 1 行 `return slog.StringValue(RedactedValue)`（`RedactedValue = "***REDACTED***"`）。
@@ -405,7 +449,7 @@
 
 ---
 
-### 第二部分：第 3 关 Code Review 揪出的 7 个真实 Bug 与实测验收成绩单
+### 第三部分：第 3 关 Code Review 揪出的 7 个真实 Bug 与实测验收成绩单
 
 1. **`New` 与 `NewWithConfig` 未初始化 `l.level`（必崩 Nil Pointer Panic）**：调用 `l.level.Set(...)` 时 `l.level` 为 `nil`；现已抽出公共 `buildLogger` 统一 `lv := new(slog.LevelVar)`。
 2. **动态热调级别失效**：`slog.HandlerOptions.Level` 传了静态值 `o.level` 而非原子指针 `lv`；已改为 `Level: lv`。
@@ -422,7 +466,7 @@
   * `BenchmarkSyncLoggerInfo-18`：**`296.0 ns/op | 0 B/op | 0 allocs/op`**
   * `BenchmarkAsyncWriterWrite-18`：**`261.6 ns/op | 0 B/op | 0 allocs/op`**
 
-### 第三部分：第 3 关测试代码编写思路（[log_test.go](../log/log_test.go)）
+### 第四部分：第 3 关测试代码编写思路（[log_test.go](../log/log_test.go)）
 * **两个关键测试桩设计**：
   * `safeBuffer`：带 `sync.Mutex` 的 `bytes.Buffer`，避免异步后台刷盘协程写缓冲时测试桩自身触发 `-race` 假报警。
   * `blockingWriter`：用 `started` + `release` 双通道确定性阻塞后台 `loop` 协程，取代脆弱的 `time.Sleep`，毫秒级稳定复现队列满背压。
