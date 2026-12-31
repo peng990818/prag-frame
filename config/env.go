@@ -2,10 +2,10 @@ package config
 
 import (
     "bytes"
-    "strings"
+    "encoding/json"
     "os"
     "slices"
-    "encoding/json"
+    "strings"
 )
 
 func ExpandEnv(raw []byte) []byte {
@@ -132,8 +132,9 @@ func (s *EnvSource) Load() ([]*KeyValue, error) {
     }
     return []*KeyValue{
         {
-            Key:   "env:" + s.prefix,
-            Value: data,
+            Key:    "env:" + s.prefix,
+            Value:  data,
+            Format: "json",
         },
     }, nil
 }
